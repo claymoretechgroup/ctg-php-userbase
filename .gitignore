@@ -1,0 +1,23 @@
+# AI
+.claude/
+.codex/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs
+*.log
+
+# PHP
+.env
+vendor/
+composer.lock
+lib/
+staging/
