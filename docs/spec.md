@@ -1,7 +1,7 @@
 # ctg-php-userbase — PHP Implementation Specification
 
 Stage 2 artifact. Implements `design-docs/userbase-design-doc.md`
-("CTG Userbase") at commit **`dd4b436`** — **the sole behavioral
+("CTG Userbase") at commit **`9a75d84`** — **the sole behavioral
 authority**. Every behavior in this
 spec traces to a section of that document; sections are cited by name
 rather than by line number, because the document is still being amended,
@@ -113,7 +113,12 @@ interface SecretCipher {
 }
 
 interface Mailer {
-    /* Constants — the closed event set, verbatim from Mail Events */
+    /* Constants — the closed event set, verbatim from Mail Events.
+       The symbolic name IS the wire value: Mailer receives `event` as
+       one of these strings, the design doc's Mail Events table names
+       exactly these strings, and the recording double and the
+       conformance cases compare against them. The constants exist so
+       callers write Mailer::MFA_ENABLED, never a bare literal. */
     public const EMAIL_VERIFICATION              = 'EMAIL_VERIFICATION';
     public const EMAIL_ALREADY_REGISTERED_NOTICE = 'EMAIL_ALREADY_REGISTERED_NOTICE';
     public const PASSWORD_RESET_LINK             = 'PASSWORD_RESET_LINK';
@@ -291,7 +296,7 @@ interface LoginAttemptStorage {
     public function lastAttemptAt(string $identifier): ?int;
 }
 
-interface UsedJtiStorage {
+interface UsedJTIStorage {
     // :: STRING -> ARRAY|NULL
     public function find(string $jti): ?array;
     // :: ARRAY -> VOID
@@ -325,7 +330,7 @@ snake_case**, with no additions and no renames: `token`, `expires_at`,
 ```php
 namespace CTG\Userbase\Services;
 
-class CTGJwtService
+class CTGJWTService
 {
     /* Constants */
     public const RESERVED_CLAIMS = ['iss','aud','sub','permissions','scoped_permissions','group_ids','scope','iat','exp','jti'];
@@ -345,8 +350,8 @@ class CTGJwtService
     // NOTE: validates eagerly; throws SIGNING_KEY_INVALID / INVALID_ARGUMENT
     public function __construct(array $config);
 
-    // :: STRING, grants, STRING, INT, ?ARRAY -> {token:STRING, claims:ARRAY}
-    // NOTE: $grants is a Grants array — all three of GRANT_KEYS must be
+    // :: STRING, GRANTS, STRING, INT, ?ARRAY -> {token:STRING, claims:ARRAY}
+    // NOTE: $grants is a GRANTS array — all three of GRANT_KEYS must be
     //       present or INVALID_ARGUMENT is thrown before anything is
     //       signed. The service does not resolve roles, does not read
     //       groups, and does not enforce the two lists' disjointness.
@@ -358,11 +363,11 @@ class CTGJwtService
     // :: VOID -> STRING
     public function activeKeyId(): string;
 
-    // Static Factory Method :: ARRAY -> ctgJwtService
+    // Static Factory Method :: ARRAY -> ctgJWTService
     public static function init(array $config): static;
 }
 
-class CTGTotpService
+class CTGTOTPService
 {
     public const DIGITS = [6, 7, 8];
     public const ALGORITHMS = ['SHA1', 'SHA256', 'SHA512'];
@@ -378,7 +383,7 @@ class CTGTotpService
     public function generateSecret(): string;
 
     // :: STRING, STRING -> STRING
-    public function provisioningUri(string $secret, string $accountLabel): string;
+    public function provisioningURI(string $secret, string $accountLabel): string;
 
     // :: STRING, STRING, ?INT -> {valid:BOOL, time_step:INT}
     public function verify(string $secret, string $code, ?int $lastAcceptedStep = null): array;
@@ -422,7 +427,7 @@ class CTGPermissionService
     // :: [STRING] -> [STRING]
     public function resolvePermissions(array $roleNames): array;
 
-    // :: [STRING], [INT] -> grants
+    // :: [STRING], [INT] -> GRANTS
     // {permissions, scoped_permissions, group_ids} — the two permission
     // lists disjoint, global subsuming scoped; group_ids echoed as
     // stored, deduplicated by first occurrence, never filtered
@@ -525,21 +530,21 @@ class CTGTokenLifecycle
     public function consumeOneTimeToken(string $token, string $purpose): array;
 
     // :: STRING, STRING, STRING, INT -> VOID
-    public function claimJti(string $jti, string $purpose, string $userId, int $expiresAt): void;
+    public function claimJTI(string $jti, string $purpose, string $userId, int $expiresAt): void;
 
     // :: STRING, STRING, STRING, INT -> INT
-    public function recordJtiFailure(string $jti, string $purpose, string $userId, int $expiresAt): int;
+    public function recordJTIFailure(string $jti, string $purpose, string $userId, int $expiresAt): int;
 
     public static function init(array $config): static;
 }
 ```
 
-### `CTG\Userbase\Services\CTGAuthOperations` — the Auth Flows table
+### `CTG\Userbase\Services\CTGAuthOps` — the Auth Flows table
 
 ```php
 namespace CTG\Userbase\Services;
 
-class CTGAuthOperations
+class CTGAuthOps
 {
     public const STATUSES = ['pending', 'active', 'locked'];
     public const PASSWORD_MAX_CEILING = 256;
@@ -574,7 +579,7 @@ class CTGAuthOperations
     public function login(array $input): array;
 
     // :: {mfa_token:STRING, code?:STRING, recovery_code?:STRING, ip:?STRING, user_agent?:?STRING} -> authenticated
-    public function mfaVerify(array $input): array;
+    public function verifyMFA(array $input): array;
 
     // :: {refresh_token:STRING, ip:?STRING, user_agent?:?STRING} -> authenticated
     public function refresh(array $input): array;
@@ -599,13 +604,13 @@ class CTGAuthOperations
     /* Self-service — each gated by one reserved `user` permission */
 
     // :: {actor:ARRAY} -> {provisioning_uri:STRING, secret:STRING}   [mfa:manage]
-    public function mfaSetup(array $input): array;
+    public function setupMFA(array $input): array;
 
     // :: {actor:ARRAY, code:STRING} -> {recovery_codes:[STRING]}     [mfa:manage]
-    public function mfaConfirm(array $input): array;
+    public function confirmMFA(array $input): array;
 
     // :: {actor:ARRAY, password:STRING, code?:STRING, recovery_code?:STRING} -> profile   [mfa:manage]
-    public function mfaDisable(array $input): array;
+    public function disableMFA(array $input): array;
 
     // :: {actor:ARRAY, current_password:STRING, new_password:STRING, current_refresh_token?:STRING} -> {status:STRING}   [password:change]
     public function changePassword(array $input): array;
@@ -632,19 +637,19 @@ class CTGAuthOperations
 }
 ```
 
-### `CTG\Userbase\Services\CTGAdminOperations` — the Administration Flows table
+### `CTG\Userbase\Services\CTGAdminOps` — the Administration Flows table
 
 ```php
 namespace CTG\Userbase\Services;
 
-class CTGAdminOperations
+class CTGAdminOps
 {
     public const ADMIN_LIST_DEFAULT_LIMIT = 50;
     public const ADMIN_LIST_MAX_LIMIT = 200;
 
     // CONSTRUCTOR :: ARRAY -> $this
-    // Consumes the same shared configuration map as CTGAuthOperations,
-    // plus the bound CTGAuthOperations instance
+    // Consumes the same shared configuration map as CTGAuthOps,
+    // plus the bound CTGAuthOps instance
     public function __construct(array $config);
 
     // :: {secret:STRING, email:STRING, password:STRING, ip:?STRING} -> profile   [secret-gated]
@@ -842,15 +847,15 @@ matching contract. Schema in [MySQL Schema](#mysql-schema).
 ```php
 namespace CTG\Userbase\Storage;
 
-class CTGMysqlUserStorage           implements Interfaces\UserStorage { public function __construct(array $config); public static function init(array $config): static; /* contract methods */ }
-class CTGMysqlRoleStorage           implements Interfaces\RoleStorage { /* … */ }
-class CTGMysqlGroupStorage          implements Interfaces\GroupStorage { /* … */ }
-class CTGMysqlPermissionStorage     implements Interfaces\PermissionStorage { /* … */ }
-class CTGMysqlRefreshTokenStorage   implements Interfaces\RefreshTokenStorage { /* … */ }
-class CTGMysqlOneTimeTokenStorage   implements Interfaces\OneTimeTokenStorage { /* … */ }
-class CTGMysqlRecoveryCodeStorage   implements Interfaces\RecoveryCodeStorage { /* … */ }
-class CTGMysqlLoginAttemptStorage   implements Interfaces\LoginAttemptStorage { /* … */ }
-class CTGMysqlUsedJtiStorage        implements Interfaces\UsedJtiStorage { /* … */ }
+class CTGMySQLUserStorage           implements Interfaces\UserStorage { public function __construct(array $config); public static function init(array $config): static; /* contract methods */ }
+class CTGMySQLRoleStorage           implements Interfaces\RoleStorage { /* … */ }
+class CTGMySQLGroupStorage          implements Interfaces\GroupStorage { /* … */ }
+class CTGMySQLPermissionStorage     implements Interfaces\PermissionStorage { /* … */ }
+class CTGMySQLRefreshTokenStorage   implements Interfaces\RefreshTokenStorage { /* … */ }
+class CTGMySQLOneTimeTokenStorage   implements Interfaces\OneTimeTokenStorage { /* … */ }
+class CTGMySQLRecoveryCodeStorage   implements Interfaces\RecoveryCodeStorage { /* … */ }
+class CTGMySQLLoginAttemptStorage   implements Interfaces\LoginAttemptStorage { /* … */ }
+class CTGMySQLUsedJTIStorage        implements Interfaces\UsedJTIStorage { /* … */ }
 ```
 
 These are `Util`-class citizens in the same sense: instantiated by the
@@ -886,21 +891,21 @@ class CTGUserbaseCookie
     public static function readRefreshCookie(?string $cookieHeaderValue): ?string;
 }
 
-class CTGUserbaseHttp
+class CTGUserbaseHTTP
 {
     // CONSTRUCTOR :: ARRAY -> $this
-    // Consumes: auth_operations (CTGAuthOperations),
-    //           admin_operations (CTGAdminOperations),
-    //           jwt (CTGJwtService),
+    // Consumes: auth_operations (CTGAuthOps),
+    //           admin_operations (CTGAdminOps),
+    //           jwt (CTGJWTService),
     //           clock (Interfaces\Clock),
     //           expose_error_details (BOOL, default false)
     public function __construct(array $config);
 
-    // :: VOID -> ctgAuthOperations
-    public function auth(): CTGAuthOperations;
+    // :: VOID -> ctgAuthOps
+    public function auth(): CTGAuthOps;
 
-    // :: VOID -> ctgAdminOperations
-    public function admin(): CTGAdminOperations;
+    // :: VOID -> ctgAdminOps
+    public function admin(): CTGAdminOps;
 
     // :: VOID -> INT
     // Current time from the bound Clock — the endpoint layer's only
@@ -910,8 +915,8 @@ class CTGUserbaseHttp
     public function now(): int;
 
     // :: ctgUserbaseError, ?BOOL -> {status:INT, envelope:ARRAY|STRING}
-    // Pure mapping — the design doc's toHttpError
-    public function toHttpError(CTGUserbaseError $e, ?bool $expose = null): array;
+    // Pure mapping — the design doc's toHTTPError
+    public function toHTTPError(CTGUserbaseError $e, ?bool $expose = null): array;
 
     // :: STRING -> (STRING -> ARRAY)
     // Builds the onAuth verifier for one required scope
@@ -1025,7 +1030,7 @@ class CTGMemoryUserStorage         implements Interfaces\UserStorage {
     //       so it must do by hand what the MySQL binding's foreign keys
     //       do: delete() drops the user's memberships with the record,
     //       and every group_ids it returns is sorted ASCENDING BY ID,
-    //       matching CTGMysqlUserStorage's assembly order. It is also
+    //       matching CTGMySQLUserStorage's assembly order. It is also
     //       the only binding in which a membership can name a group
     //       that does not exist — which is where the design doc's
     //       unknown-group rule is asserted.
@@ -1053,7 +1058,7 @@ class CTGMemoryRefreshTokenStorage implements Interfaces\RefreshTokenStorage { p
 class CTGMemoryOneTimeTokenStorage implements Interfaces\OneTimeTokenStorage { public function calls(string $method): int; }
 class CTGMemoryRecoveryCodeStorage implements Interfaces\RecoveryCodeStorage { public function calls(string $method): int; }
 class CTGMemoryLoginAttemptStorage implements Interfaces\LoginAttemptStorage { public function calls(string $method): int; }
-class CTGMemoryUsedJtiStorage      implements Interfaces\UsedJtiStorage      { public function calls(string $method): int; }
+class CTGMemoryUsedJTIStorage      implements Interfaces\UsedJTIStorage      { public function calls(string $method): int; }
 ```
 
 Every double additionally exposes `throwOn(string $method): static`, so
@@ -1084,8 +1089,8 @@ class CTGFixedGrants
     public function claims(array $parts = []): array;
 
     // :: {permissions?:[STRING], scoped_permissions?:[STRING],
-    //     group_ids?:[INT]} -> grants
-    // The three-key Grants array, for handing straight to issue()
+    //     group_ids?:[INT]} -> GRANTS
+    // The three-key GRANTS array, for handing straight to issue()
     public function grants(array $parts = []): array;
 
     // Static Factory Method :: ARRAY -> ctgFixedGrants
@@ -1235,15 +1240,15 @@ ctg-php-userbase/
 ├── src/
 │   ├── CTGUserbaseError.php
 │   ├── Interfaces/      (14 interfaces, one file each)
-│   ├── Services/        (CTGJwtService, CTGTotpService,
+│   ├── Services/        (CTGJWTService, CTGTOTPService,
 │   │                     CTGPermissionService, CTGRecoveryCodeService,
-│   │                     CTGTokenLifecycle, CTGAuthOperations,
-│   │                     CTGAdminOperations)
+│   │                     CTGTokenLifecycle, CTGAuthOps,
+│   │                     CTGAdminOps)
 │   ├── Util/            (CTGSystemClock, CTGSystemRandom,
 │   │                     CTGPasswordHasher, CTGSodiumSecretCipher,
 │   │                     CTGBase32Codec)
-│   ├── Storage/         (9 CTGMysql*Storage)
-│   ├── Endpoints/       (CTGUserbaseCookie, CTGUserbaseHttp,
+│   ├── Storage/         (9 CTGMySQL*Storage)
+│   ├── Endpoints/       (CTGUserbaseCookie, CTGUserbaseHTTP,
 │   │                     CTGUserbaseEndpoint, CTGUserbaseValidators)
 │   └── Testing/         (15 doubles + CTGFixedGrants)
 ├── schema/
@@ -1302,12 +1307,12 @@ $refreshTokenRecord = [
 $oneTimeTokenRecord = ['id','user_id','purpose','token_hash','payload','expires_at','used_at','created_at'];
 $recoveryCodeRecord = ['id','user_id','code_hash','used_at','created_at'];
 $loginAttemptRecord = ['identifier','ip','success','created_at'];
-$usedJtiRecord      = ['jti','purpose','user_id','failure_count','consumed_at','expires_at'];
+$usedJTIRecord      = ['jti','purpose','user_id','failure_count','consumed_at','expires_at'];
 $roleRecord         = ['name','permissions','scoped','created_at','updated_at'];
 $groupRecord        = ['id','name','roles','created_at','updated_at'];
 $permissionRecord   = ['id','name','created_at','updated_at'];
 
-$grants       = ['permissions','scoped_permissions','group_ids'];
+$grants       = ['permissions','scoped_permissions','group_ids'];   // GRANTS
 $claims       = ['iss','aud','sub','permissions','scoped_permissions','group_ids','scope','iat','exp','jti'];
 $sessionState = ['access_token','access_expires_at','refresh_token','refresh_expires_at'];
 $authenticated= ['user' => $profile, 'state' => $sessionState];
@@ -1345,11 +1350,30 @@ of "belongs to no group". This is the "key always present" rule above,
 applied to the three keys most likely to be dropped by a JSON round trip
 that turns an empty PHP list into an omitted field.
 
+#### GRANTS
+
 `$grants` is the structure `resolveGrants` produces and `issue` signs.
-It is a plain array like everything else, and `issue` validates only
-that all three keys are present — it does not resolve, does not read
-group storage, and does not enforce the two lists' disjointness, which
-is `resolveGrants`'s job (Jwt → issue).
+It is named, because three methods take or return it and a bare `ARRAY`
+in their signatures says nothing about which three keys:
+
+```
+GRANTS :: { permissions: ARRAY<STRING>,
+            scoped_permissions: ARRAY<STRING>,
+            group_ids: ARRAY<INT> }
+```
+
+`GRANTS` is the name used in the Hindley-Milner signature comments of
+`CTGJWTService::issue`, `CTGPermissionService::resolveGrants`, and
+`CTGFixedGrants::grants`. It is a **notation**, not a class: like every
+other shape here it is a plain PHP array (see
+[JC-2](#language-specific-decisions)), and nothing checks it at runtime
+beyond `issue`'s presence test.
+
+All three keys are always present, and an empty one is `[]` — the same
+rule the three list claims follow, for the same reason. `issue`
+validates only that presence: it does not resolve, does not read group
+storage, and does not enforce the two lists' disjointness, which is
+`resolveGrants`'s job (Jwt Service → issue).
 
 `Login result` is the one discriminated union
 (Data Shapes → `mfa_required` Is a Discriminant):
@@ -1361,7 +1385,7 @@ is `resolveGrants`'s job (Jwt → issue).
 ['mfa_required' => false, 'user' => $profile, 'state' => $sessionState]
 ```
 
-`mfaVerify` and `refresh` return `$authenticated` and carry **no**
+`verifyMFA` and `refresh` return `$authenticated` and carry **no**
 `mfa_required` key at all.
 
 Lists returned by the library (`permissions`, `roles`, `[profile]`) are
@@ -1374,27 +1398,27 @@ never turns a filtered list into an object.
 
 One PHP associative array, keys exactly as the design doc's Configuration
 section names them. Nothing is read from the environment by the library.
-`CTGAuthOperations` and `CTGAdminOperations` consume the **same map** —
+`CTGAuthOps` and `CTGAdminOps` consume the **same map** —
 one deployment configuration, validated identically by both constructors,
 so a value can never mean two things ([JC-17](#language-specific-decisions)).
 
 | Key | PHP type | Default | Validated at construction by |
 |-----|----------|---------|------------------------------|
-| `issuer` | `string` | required | Jwt, operations (non-empty) |
-| `audience` | `string` | required | Jwt, operations (non-empty) |
-| `algorithm` | `string` | `'HS256'` | Jwt (must be `HS256`) |
-| `keyring` | `array<string,string>` | required | Jwt (non-empty; each secret ≥ 32 octets) |
-| `active_key_id` | `string` | required | Jwt (must be a keyring key) |
-| `leeway_seconds` | `int` | `30` | Jwt, operations (≥ 0) |
+| `issuer` | `string` | required | JWT, operations (non-empty) |
+| `audience` | `string` | required | JWT, operations (non-empty) |
+| `algorithm` | `string` | `'HS256'` | JWT (must be `HS256`) |
+| `keyring` | `array<string,string>` | required | JWT (non-empty; each secret ≥ 32 octets) |
+| `active_key_id` | `string` | required | JWT (must be a keyring key) |
+| `leeway_seconds` | `int` | `30` | JWT, operations (≥ 0) |
 | `access_ttl` | `int` | `900` | operations (> 0) |
 | `mfa_pending_ttl` | `int` | `300` | operations (> 0) |
 | `refresh_ttl` | `int` | `1209600` | TokenLifecycle (> 0) |
 | `one_time_ttl` | `array<string,int>` | per Purpose Values | TokenLifecycle |
-| `totp_digits` | `int` | `6` | Totp (6, 7, or 8) |
-| `totp_period` | `int` | `30` | Totp (> 0) |
-| `totp_algorithm` | `string` | `'SHA1'` | Totp (SHA1/SHA256/SHA512) |
-| `totp_window` | `int` | `1` | Totp (≥ 0) |
-| `totp_issuer_label` | `string` | required | Totp (non-empty) |
+| `totp_digits` | `int` | `6` | TOTP (6, 7, or 8) |
+| `totp_period` | `int` | `30` | TOTP (> 0) |
+| `totp_algorithm` | `string` | `'SHA1'` | TOTP (SHA1/SHA256/SHA512) |
+| `totp_window` | `int` | `1` | TOTP (≥ 0) |
+| `totp_issuer_label` | `string` | required | TOTP (non-empty) |
 | `recovery_code_count` | `int` | `10` | RecoveryCodes (> 0) |
 | `recovery_code_bytes` | `int` | `8` | RecoveryCodes (≥ 4) |
 | `opaque_token_bytes` | `int` | `32` | TokenLifecycle (≥ 16) |
@@ -1427,20 +1451,20 @@ option under Ports → binding requirement.
 | `clock` | `Interfaces\Clock` | both |
 | `random` | `Interfaces\RandomSource` | both |
 | `hasher` | `Interfaces\PasswordHasher` | both |
-| `cipher` | `Interfaces\SecretCipher` | `CTGAuthOperations` |
-| `base32` | `Util\CTGBase32Codec` | `CTGTotpService` |
+| `cipher` | `Interfaces\SecretCipher` | `CTGAuthOps` |
+| `base32` | `Util\CTGBase32Codec` | `CTGTOTPService` |
 | `mailer` | `Interfaces\Mailer` | both |
 | `users`, `roles`, `groups`, `permissions`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `login_attempts`, `used_jtis` | the nine storage contracts | both |
 
 The binding key stays `groups` — it names the **port**, which the design
 doc calls `GroupStorage`. The MySQL binding of that port spans two
 tables (`user_groups` and `user_group_members`); that is a fact about
-`CTGMysqlGroupStorage` and `CTGMysqlUserStorage`, not about the map.
+`CTGMySQLGroupStorage` and `CTGMySQLUserStorage`, not about the map.
 Nine storage contracts, ten tables.
 | `jwt`, `totp`, `permission_service`, `recovery`, `token_lifecycle` | the five core services | both |
-| `auth_operations` | `CTGAuthOperations` | `CTGAdminOperations` only |
+| `auth_operations` | `CTGAuthOps` | `CTGAdminOps` only |
 
-`CTGTotpService` checks `base32` the same way it checks `clock` and
+`CTGTOTPService` checks `base32` the same way it checks `clock` and
 `random`: `instanceof Util\CTGBase32Codec`, `INVALID_ARGUMENT` naming it
 when absent. It is a concrete class rather than an interface — there is
 one correct base32 and nothing to substitute — but it is bound and
@@ -1458,23 +1482,43 @@ and throws `INVALID_ARGUMENT` **naming the absent binding** in `msg`
 Design-doc operation → PHP method. Names are carried across unchanged
 except where a row says otherwise.
 
-### Jwt Service → `Services\CTGJwtService`
+**Acronyms are UPPERCASE in every PHP identifier** — class, interface,
+method, property, and constant — matching `CTGDB` and `CTGDBConn` in the
+sibling libraries. So the doc's `Jwt` service is `CTGJWTService`, its
+`Totp` service is `CTGTOTPService`, `UsedJtiStorage` is
+`UsedJTIStorage`, and `toHttpError` is `toHTTPError`. Two things are
+deliberately **not** swept:
+
+- **`Id` is a word, not an acronym.** `findById`, `$userId`,
+  `active_key_id`, and `group_ids` keep their spelling.
+- **snake_case data keys are not identifiers.** `mfa_token`,
+  `provisioning_uri`, `group_ids`, `used_jtis`, and every other record,
+  claim, config, and envelope key is a wire value fixed by the design
+  doc and is left exactly as the doc writes it. Renaming one would be a
+  behavior change, not a style change.
+
+Where a mapping table's left column names a design-doc section or
+constructor (`Jwt(config)`, `Totp(config)`), it keeps the doc's own
+spelling — that column cites the document, and the right-hand column is
+where our convention applies.
+
+### Jwt Service → `Services\CTGJWTService`
 
 | Design doc | PHP | Adaptation |
 |-----------|-----|-----------|
-| `Jwt(config)` | `__construct(array $config)` | class named `CTGJwtService` (CTG class-prefix convention) |
+| `Jwt(config)` | `__construct(array $config)` | class named `CTGJWTService` (CTG class-prefix convention) |
 | `init(config)` | `static init(array): static` | |
-| `issue(subject, grants, scope, ttl_seconds, extra_claims?)` | `issue(string, array, string, int, ?array): array` | `$grants` is the three-key Grants array; returns `['token'=>string,'claims'=>array]` |
+| `issue(subject, grants, scope, ttl_seconds, extra_claims?)` | `issue(string, array, string, int, ?array): array` | `$grants` is a [GRANTS](#grants) array; returns `['token'=>string,'claims'=>array]` |
 | `verify(token, required_scope)` | `verify(string, ?string): array` | `required_scope` nullable — the doc's step 10 says "if supplied" |
 | `activeKeyId()` | `activeKeyId(): string` | |
 
-### Totp Service → `Services\CTGTotpService`
+### Totp Service → `Services\CTGTOTPService`
 
 | Design doc | PHP | Adaptation |
 |-----------|-----|-----------|
 | `Totp(config)` / `init` | `__construct` / `init` | |
 | `generateSecret()` | `generateSecret(): string` | |
-| `provisioningUri(secret, account_label)` | `provisioningUri(string, string): string` | |
+| `provisioningURI(secret, account_label)` | `provisioningURI(string, string): string` | |
 | `verify(secret, code, last_accepted_step?)` | `verify(string, string, ?int): array` | returns `['valid'=>true,'time_step'=>int]`; failure throws |
 
 ### Permission Service → `Services\CTGPermissionService`
@@ -1520,10 +1564,10 @@ except where a row says otherwise.
 | `issueOneTimeToken(user_id, purpose, payload?)` | `issueOneTimeToken(string, string, ?array): array` |
 | `resolveOneTimeToken(token, purpose)` | `resolveOneTimeToken(string, string): array` |
 | `consumeOneTimeToken(token, purpose)` | `consumeOneTimeToken(string, string): array` |
-| `claimJti(jti, purpose, user_id, expires_at)` | `claimJti(string, string, string, int): void` |
-| `recordJtiFailure(jti, purpose, user_id, expires_at)` | `recordJtiFailure(string, string, string, int): int` |
+| `claimJTI(jti, purpose, user_id, expires_at)` | `claimJTI(string, string, string, int): void` |
+| `recordJTIFailure(jti, purpose, user_id, expires_at)` | `recordJTIFailure(string, string, string, int): int` |
 
-### Auth Flows → `Services\CTGAuthOperations`
+### Auth Flows → `Services\CTGAuthOps`
 
 All 23 Auth Flow operations map to the method of the identical
 name, taking one `array $input` and returning `array` — **except**
@@ -1542,7 +1586,7 @@ signatures are positional and are kept positional:
 endpoint answers 204 — the endpoint discards the body, the core does not
 change shape.
 
-### Administration Flows → `Services\CTGAdminOperations`
+### Administration Flows → `Services\CTGAdminOps`
 
 All 21 rows map to the method of the identical name, taking one
 `array $input` and returning `array`. No name adaptations — the seven
@@ -1560,7 +1604,7 @@ it is an `int`. `user_id` on the two membership operations is a
 
 | Design doc | PHP |
 |-----------|-----|
-| `toHttpError(auth_error, expose?)` | `CTGUserbaseHttp::toHttpError(CTGUserbaseError, ?bool): array` |
+| `toHTTPError(auth_error, expose?)` | `CTGUserbaseHTTP::toHTTPError(CTGUserbaseError, ?bool): array` |
 | `refreshCookie(token, max_age_seconds)` | `CTGUserbaseCookie::refreshCookie(string, int): string` |
 | `clearRefreshCookie()` | `CTGUserbaseCookie::clearRefreshCookie(): string` |
 | `readRefreshCookie(cookie_header_value)` | `CTGUserbaseCookie::readRefreshCookie(?string): ?string` |
@@ -1667,7 +1711,7 @@ Construction rules (Error Structure):
 - `$msg` defaults to the type name when `null` is passed.
 - `$data` is the design doc's `details` map. The property is named `data`
   per the CTG error convention; the **envelope key stays `details`**, set
-  by `toHttpError`. `$data` is `null` when the type carries no details.
+  by `toHTTPError`. `$data` is `null` when the type carries no details.
 - The integer code goes to `parent::__construct($msg, $code)`, so
   `getCode()` returns it. `\Exception::$code` is not redeclared.
 - `lookup()` returns `null` for an unrecognized key (`CTGDBError`
@@ -1679,7 +1723,7 @@ Details payloads, per Error Structure:
 |------|---------|--------------|
 | `TOO_MANY_ATTEMPTS` | `['retry_after' => int]` | `checkAttempt` step 4 |
 | `PASSWORD_POLICY_VIOLATION` | `['failed' => string[]]` | the password policy, listing every enabled requirement that failed |
-| `MFA_ATTEMPTS_EXCEEDED` | `['failures' => int]` | `recordJtiFailure` step 3 |
+| `MFA_ATTEMPTS_EXCEEDED` | `['failures' => int]` | `recordJTIFailure` step 3 |
 | `ROLE_NOT_FOUND` | `['name' => string]` | the first unknown role in the submitted list |
 | `PERMISSION_NOT_FOUND` | `['name' => string]` | the first unregistered permission in the submitted list |
 | `GROUP_NOT_FOUND` | `null` | — carries **no** details; it is raised for an identifier the caller already holds, exactly like `USER_NOT_FOUND`. A group's `roles` list fails with `ROLE_NOT_FOUND`, which carries its own name. |
@@ -1709,7 +1753,7 @@ the owner reachable at all — the design doc requires the notification to
 go "to the owning account", and without the id the catch frame has no
 record to read one from.
 
-`CTGAuthOperations::refresh` step 1 catches it, resolves the owner,
+`CTGAuthOps::refresh` step 1 catches it, resolves the owner,
 dispatches, and re-throws the **same** error object so nothing about the
 failure changes on the way out:
 
@@ -1892,7 +1936,7 @@ cases.
 
 `CTGBase32Codec` is a `Util` citizen and obeys the `Util` guardrail
 without exception: it is **instantiable**, constructed by the caller,
-passed into `CTGTotpService` by the configuration map, and never reached
+passed into `CTGTOTPService` by the configuration map, and never reached
 for statically from inside a service. It has no state to speak of, which
 is exactly the argument that would make it a static helper — and that
 argument is refused here for the same reason it is refused for
@@ -1904,9 +1948,9 @@ No test double is specified for it. The codec is a total,
 deterministic function of its input with no clock, no randomness, and no
 storage, so there is nothing a double could vary; conformance asserts
 its output directly against the RFC 4648 §10 vectors, and every case
-that reaches it through `CTGTotpService` uses the real one.
+that reaches it through `CTGTOTPService` uses the real one.
 
-`provisioningUri` builds the doc's exact string rather than calling
+`provisioningURI` builds the doc's exact string rather than calling
 otphp's `getProvisioningUri()`, which omits parameters that equal its own
 defaults and would therefore emit a different URI than the pinned
 conformance case:
@@ -1918,6 +1962,26 @@ otpauth://totp/{issuer}:{account}?secret={s}&issuer={issuer}&algorithm={A}&digit
 `{issuer}` and `{account}` are `rawurlencode`d (so `@` becomes `%40`,
 matching the pinned case `Acme:user%40example.com`); the query parameters
 appear in exactly the order above.
+
+**The URI is the contract; rendering it is the client's job.** Every
+authenticator application enrolls by scanning a QR code whose payload is
+exactly this `otpauth://` string, and the client — web page or mobile
+screen — draws that code from the string `setupMFA` hands it. This
+library never produces an image. Doing so would put a presentation
+concern and an image-encoding dependency inside a credential operation,
+for an artifact the client can generate on its own, and the pinned
+dependency table suspends the zero-dependency rule for exactly two
+packages, each because the design doc mandates delegating a *protocol* —
+neither of which a QR encoder is. otphp ships no QR generation either,
+so there is nothing here to decline to use.
+
+Conformance asserts on the URI string, never on a rendering of it:
+`provisioningURI` is a total function of the secret, the account label,
+and the three configured parameters, which is what makes the pinned case
+assertable byte-for-byte. `setupMFA` returns `provisioning_uri` and
+`secret` and nothing else — no `qr`, no `qr_url`, no data URI — and an
+implementation that adds one has added surface the design doc does not
+define.
 
 ### Password hashing — `Util\CTGPasswordHasher`
 
@@ -1963,7 +2027,7 @@ utility class:
 | SHA-256 hex | `hash('sha256', $value)` — 64 lowercase hex |
 | constant-time compare | `hash_equals()` — everywhere, never `===` on secret material |
 | hex encode | `bin2hex()` |
-| base32 | **not** a private helper — `Util\CTGBase32Codec`, injected into `CTGTotpService`. It is the one encoding here whose output is part of the observable surface (`generateSecret`, and therefore the provisioning URI), so it is a bound, substitutable citizen rather than a private static like the four above. |
+| base32 | **not** a private helper — `Util\CTGBase32Codec`, injected into `CTGTOTPService`. It is the one encoding here whose output is part of the observable surface (`generateSecret`, and therefore the provisioning URI), so it is a bound, substitutable citizen rather than a private static like the four above. |
 | code-point length | `mb_strlen($p, 'UTF-8')` — Unicode code points, not octets |
 | Unicode classes | `preg_match('/\p{Lu}/u')`, `/\p{Ll}/u`, `/\p{Nd}/u`, and "neither letter nor digit nor whitespace" as `/[^\p{L}\p{N}\s]/u` |
 
@@ -2007,7 +2071,7 @@ sitting a few lines apart with one flag stated and the other implied is
 how the wrong one gets copied.
 
 ```php
-// :: [STRING], [INT] -> grants
+// :: [STRING], [INT] -> GRANTS
 public function resolveGrants(array $roleNames, array $groupIds): array
 ```
 
@@ -2138,7 +2202,7 @@ never the target user, and never writes.
 
 ### The two-stage check, written once
 
-Every target-ful operation on `CTGAdminOperations` uses the same two
+Every target-ful operation on `CTGAdminOps` uses the same two
 private steps. They are declared once and are the only place either
 stage's semantics appear:
 
@@ -2212,7 +2276,7 @@ read is introduced by scoping" a property of the signature.
 | Form | Operations | First step |
 |------|-----------|-----------|
 | **Targetless (installation)** | `listRoles`, `createRole`, `updateRole`, `deleteRole`, `listPermissions`, `createPermission`, `updatePermission`, `deletePermission`, `createGroup`, `adminCreateUser`, `bootstrapAdmin` (secret-gated) | `hasPermission` — a scoped permission never satisfies it |
-| **Targetless (self-service)** | `getProfile`, `updateProfile`, `changePassword`, `requestEmailChange`, `mfaSetup`, `mfaConfirm`, `mfaDisable`, `listSessions`, `revokeSession`, `revokeOtherSessions` | `hasPermission` — same predicate, same reason |
+| **Targetless (self-service)** | `getProfile`, `updateProfile`, `changePassword`, `requestEmailChange`, `setupMFA`, `confirmMFA`, `disableMFA`, `listSessions`, `revokeSession`, `revokeOtherSessions` | `hasPermission` — same predicate, same reason |
 | **Target-ful** | `adminGetUser`, `adminUpdateUser`, `adminDeleteUser`, `getGroup`, `updateGroup`, `deleteGroup`, `addGroupMember`, `removeGroupMember` | `_requireAnyForm`, then `_requireOver` after the load |
 | **Filtered listing** | `adminListUsers`, `listGroups` | narrow the result rather than refuse |
 
@@ -2224,7 +2288,7 @@ user who does not exist yet is in no group, so a scoped-only holder of
 `bootstrapAdmin` is unchanged — it is secret-gated and has no actor, so
 neither stage applies to it.
 
-**Every self-service operation on `CTGAuthOperations` is targetless.**
+**Every self-service operation on `CTGAuthOps` is targetless.**
 Its subject is `actor.sub` — the caller themselves — which is not a
 target a scope could be measured against, so the check is a plain
 `hasPermission` as step 0, **before** `$this->_users->findById($actor['sub'])`:
@@ -2237,8 +2301,8 @@ $user = $this->_users->findById($actor['sub']);
 ```
 
 `_requireAnyForm` and `_requireOver` are **not** used by any of the ten,
-and `CTGAuthOperations` does not hold them — they are private to
-`CTGAdminOperations`. The consequence is the one the design doc states
+and `CTGAuthOps` does not hold them — they are private to
+`CTGAdminOps`. The consequence is the one the design doc states
 outright: one of the six reserved `user` permissions composed into a
 **scoped** role confers nothing at all. A user whose only `profile:read`
 arrives scopewise is refused `PERMISSION_DENIED` by `getProfile`, and
@@ -2422,7 +2486,7 @@ for the same reason, since it has no constraint to do it.
 
 ### The zero-roles gate
 
-`login`, `mfaVerify`, and `refresh` evaluate
+`login`, `verifyMFA`, and `refresh` evaluate
 `$this->_permissions->effectiveRoles($user['roles'], $user['group_ids'])`
 and throw `ACCOUNT_LOCKED` when the result is `[]`. The stored `roles`
 list being empty is **not** by itself a lock: a user drawing every role
@@ -2600,9 +2664,10 @@ CREATE TABLE login_attempts (
 
 CREATE TABLE used_jtis (
     -- CHAR(32): a jti is bin2hex(random->bytes(16)) — 16 octets, 32 hex
-    -- characters — as a property of how Jwt::issue generates it. CHAR(64)
-    -- is the width of a SHA-256 hex digest, which this column does not
-    -- hold; the two are not interchangeable and the wider one would pad.
+    -- characters — as a property of how CTGJWTService::issue generates it.
+    -- CHAR(64) is the width of a SHA-256 hex digest, which this column
+    -- does not hold; the two are not interchangeable, and the wider one
+    -- would pad.
     jti           CHAR(32)        NOT NULL,
     purpose       VARCHAR(32)     NOT NULL,
     user_id       CHAR(32)        NOT NULL,
@@ -2724,7 +2789,7 @@ which of the two shapes is underneath.
 | `existsWithRole` | `SELECT 1 FROM users WHERE JSON_CONTAINS(roles, JSON_QUOTE(?)) LIMIT 1`. |
 | `listByGroups` | `SELECT u.* FROM users u WHERE EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = u.id AND m.group_id IN (…)) ORDER BY u.created_at ASC, u.id ASC LIMIT ? OFFSET ?` — one placeholder per id. `EXISTS` rather than a `JOIN` so no `DISTINCT` is needed: a user in two of the supplied groups must appear once, and a join that returned them twice would corrupt the page. The predicate is in the `WHERE` clause, so `limit` and `offset` page over the filtered set and a page of 50 is a page of 50. The correlated `EXISTS` drives from `PRIMARY KEY (user_id, group_id)` — it probes by `user_id` prefix for each candidate row, which is what the composite key's leading column is for; `idx_members_group` is not what serves this query, it serves `removeGroupFromAll`'s `WHERE group_id = ?`. An empty `$groupIds` returns `[]` **without issuing a query** — the contract says an empty list matches nothing, and `IN ()` is a syntax error. |
 | `removeGroupFromAll` | `DELETE FROM user_group_members WHERE group_id = ?`, returning the affected-row count — which is exactly the number of user records changed, because the primary key makes at most one row per (user, group). One statement, one round trip, no read-modify-write, and no ordering concern: removing an edge cannot disturb the order of the edges that remain. |
-| `removeGroupFromAll` vs the FK | `fk_members_group ON DELETE CASCADE` already removes those rows when the group row is deleted, so in MySQL the explicit call is redundant. **It is still normative and still called.** `CTGAdminOperations::deleteGroup` issues `users.removeGroupFromAll($id)` **before** `groups.delete($id)`, so the count is observed while the rows are still there; the port method is the contract every storage binding implements, `CTGMemoryUserStorage` has no referential integrity and needs it, and the design doc pins a conformance case that counts the call exactly once. Reordering the two — or dropping the call because the FK covers it — makes the count zero and the case fail, which is the case doing its job. |
+| `removeGroupFromAll` vs the FK | `fk_members_group ON DELETE CASCADE` already removes those rows when the group row is deleted, so in MySQL the explicit call is redundant. **It is still normative and still called.** `CTGAdminOps::deleteGroup` issues `users.removeGroupFromAll($id)` **before** `groups.delete($id)`, so the count is observed while the rows are still there; the port method is the contract every storage binding implements, `CTGMemoryUserStorage` has no referential integrity and needs it, and the design doc pins a conformance case that counts the call exactly once. Reordering the two — or dropping the call because the FK covers it — makes the count zero and the case fail, which is the case doing its job. |
 | Membership writes | `users.update($id, ['group_ids' => $new])` reconciles the junction inside one transaction: `DELETE FROM user_group_members WHERE user_id = ? AND group_id NOT IN (…)` then `INSERT IGNORE INTO user_group_members (user_id, group_id) VALUES …`. `INSERT IGNORE` is what makes a re-add a no-op at the storage layer, and the composite primary key is what makes `INSERT IGNORE` correct rather than lossy. The operation layer still returns before calling `update` at all on an idempotent no-op, so `calls('update') === 0` holds — the storage-level idempotence is a second line, not the first. A `$new` of `[]` deletes every row for the user; `NOT IN ()` is a syntax error, so the empty case is an unconditional `DELETE … WHERE user_id = ?` with no second clause. **`INSERT IGNORE` downgrades foreign-key violations to warnings**, so a `group_id` naming no group would be silently dropped rather than refused. That is unreachable through the library — every membership write is downstream of `addGroupMember`/`removeGroupMember`, which load the group by id and refuse with `GROUP_NOT_FOUND` or `PERMISSION_DENIED` before any write — but it is worth knowing that the constraint is not the thing refusing it, the operation is. A caller writing the junction directly gets no error and no row. |
 | `GroupStorage.removeRoleFromAll` | The `users.removeRoleFromAll` statement with `user_groups` in place of `users` — **including the bound LIKE-escape argument, and the same escape character**. Group role lists hold role names, which legally contain `_`, so the hazard below applies to this statement identically and for the same reason. |
 | `GroupStorage.list` / `listByIds` | `ORDER BY name ASC`. `listByIds` is `WHERE id IN (…)` with one placeholder per id, in the same name order; an empty input returns `[]` without a query. |
@@ -2801,7 +2866,7 @@ it is gone. The conformance case that catches its removal: register roles
 `deleteRole('ops_role')` — that user must still hold `opsxrole`
 afterwards, and `modifiedIds()` must not contain their id.
 
-`CTGMysqlGroupStorage::removeRoleFromAll` is the **same statement over
+`CTGMySQLGroupStorage::removeRoleFromAll` is the **same statement over
 `user_groups`**, with the same four bound values in the same order and
 the same pipe escape character. Both statements must use the same escape
 character: a group's `roles` list holds role names, a group conferring
@@ -2882,11 +2947,11 @@ ship in
 `endpoints/` and are copied or symlinked into the deployment's document
 root.
  Each begins by requiring a deployment-owned wiring file that
-returns a composed `CTGUserbaseHttp`.
+returns a composed `CTGUserbaseHTTP`.
 
 ```
 endpoints/
-├── bootstrap.php                 # deployment wiring; returns CTGUserbaseHttp
+├── bootstrap.php                 # deployment wiring; returns CTGUserbaseHTTP
 ├── auth/
 │   ├── register.php              POST /auth/register
 │   ├── verify-email.php          POST /auth/verify-email
@@ -2944,7 +3009,7 @@ Every script follows one shape. `POST /auth/login`:
 <?php
 declare(strict_types=1);
 
-$http = require __DIR__ . '/../bootstrap.php';   // CTGUserbaseHttp
+$http = require __DIR__ . '/../bootstrap.php';   // CTGUserbaseHTTP
 
 CTGUserbaseEndpoint::init(['cors' => $cors, 'max_body_size' => 65536,
                            'expose_error_details' => $exposeErrorDetails])
@@ -2953,7 +3018,7 @@ CTGUserbaseEndpoint::init(['cors' => $cors, 'max_body_size' => 65536,
             $result = $http->auth()->login([
                 'email'      => $request->params('email'),
                 'password'   => $request->params('password'),
-                'ip'         => CTGUserbaseHttp::clientIp(),
+                'ip'         => CTGUserbaseHTTP::clientIp(),
                 'user_agent' => $request->headers('user-agent'),
             ]);
         } catch (CTGUserbaseError $e) {
@@ -3004,7 +3069,7 @@ Fixed rules across every script:
    with the three lists it needs, which is the design doc's intended
    escape hatch and the reason these operations take a claim set rather
    than a token string.
-4. **ip and user-agent**: `CTGUserbaseHttp::clientIp()`
+4. **ip and user-agent**: `CTGUserbaseHTTP::clientIp()`
    (`$_SERVER['REMOTE_ADDR']`) and `$request->headers('user-agent')`,
    read inline at each call site as the `login` script above shows.
    There is **no `device()` convenience helper**: an earlier draft
@@ -3039,8 +3104,8 @@ Fixed rules across every script:
    `Util` and `Storage`, which Release Gate 1 forbids, and would make the
    cookie's `Max-Age` unassertable under the fixed-clock double while
    every other timestamp in the same response stayed fixed.
-9. **`expose_error_details` has one owner: `CTGUserbaseHttp`.** It is the
-   design doc's config key and `toHttpError` is what consumes it. The
+9. **`expose_error_details` has one owner: `CTGUserbaseHTTP`.** It is the
+   design doc's config key and `toHTTPError` is what consumes it. The
    value is *also* handed to `CTGEndpoint`'s own `expose_error_details`
    so that the errors api-server raises before a handler runs — 405, 413,
    the content-type rejection — disclose no more than ours do. Both reads
@@ -3072,7 +3137,7 @@ implementation goes wrong quietly:
    `strictBool()`.** An absent `scoped` is a **parameter failure** —
    400, `{"success": false, "result": {"scoped": "Required"}}`, and the
    operation never runs. The same absence reaching
-   `CTGAdminOperations::createRole` directly is `INVALID_ARGUMENT` and
+   `CTGAdminOps::createRole` directly is `INVALID_ARGUMENT` and
    therefore 422. Both are correct: at the boundary a required
    parameter's absence is a parameter failure, and the core owns the
    rule for callers who bypass the boundary. The core's check must
@@ -3220,13 +3285,13 @@ plain-string authorization envelope nor the design doc's own type names
 (`CTGServerError::TYPES` has no `PERMISSION_DENIED`, and `toResult()`'s
 `array` return type cannot be widened by a subclass).
 
-`CTGUserbaseHttp::failure()` therefore emits the failure response
+`CTGUserbaseHTTP::failure()` therefore emits the failure response
 directly and terminates:
 
 ```php
 public function failure(CTGUserbaseError $e, array $headers = []): never
 {
-    ['status' => $status, 'envelope' => $envelope] = $this->toHttpError($e);
+    ['status' => $status, 'envelope' => $envelope] = $this->toHTTPError($e);
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     foreach ($headers as $name => $value) {
@@ -3251,7 +3316,7 @@ status or body, so the response is complete and well-formed. It is one
 call site, and it is the **only** place the library writes output
 outside a `CTGResponse`.
 
-`toHttpError` itself is pure and is what the conformance cases assert
+`toHTTPError` itself is pure and is what the conformance cases assert
 against; `failure()` is the thin impure emitter around it.
 
 > **Dependency note.** A
@@ -3262,7 +3327,7 @@ against; `failure()` is the thin impure emitter around it.
 
 ### Error-to-HTTP mapping
 
-`toHttpError` implements the design doc's Error-to-HTTP Mapping table
+`toHTTPError` implements the design doc's Error-to-HTTP Mapping table
 exactly. Two envelope shapes come out of it:
 
 ```php
@@ -3310,7 +3375,7 @@ what makes a scoped actor's 403 and a global actor's 404 the only two
 observable outcomes, with nothing in either distinguishing which record
 was missing.
 
-`toHttpError` must return a status for **every** one of the 53 types
+`toHTTPError` must return a status for **every** one of the 53 types
 (conformance: "no error type maps to nothing"). Any type not listed above
 is a programming error and maps to 500 `"Internal error"`; a conformance
 case walks `CTGUserbaseError::TYPES` and asserts a status comes back for
@@ -3333,12 +3398,12 @@ reclaimed.
 |---|----------|-----------|----------------------|
 | **JC-1** | `"php": ">=8.2"`, not 8.4 | The staging image is PHP 8.3 and nothing here needs an 8.4-only feature. Deviates from the CTG default of targeting 8.4; readonly properties, `never`, and `match` are all available at 8.2. | — (packaging) |
 | **JC-2** | Structures are associative arrays, not classes | Data Shapes says "structures are defined by shape"; storage is a substitutable contract whose records cross the boundary in both directions, and record classes would make every double and every storage adapter depend on a PHP-specific type. | Data Shapes; Ports → binding requirement |
-| **JC-3** | Two operation classes — `CTGAuthOperations` and `CTGAdminOperations` | Mirrors the design doc's two contract tables. Ruled by the user, superseding the single-class reading this spec originally took from the doc's one flow constructor. | Required — Auth Flows (Core); Required — Administration Flows (Core) |
+| **JC-3** | Two operation classes — `CTGAuthOps` and `CTGAdminOps` | Mirrors the design doc's two contract tables. Ruled by the user, superseding the single-class reading this spec originally took from the doc's one flow constructor. | Required — Auth Flows (Core); Required — Administration Flows (Core) |
 | **JC-4** | The TOTP window scan is ours; otphp's `leeway` is unused | `verify` must return the matched step and must apply the replay rule against it; otphp's `verify()` returns a bool. Each candidate step is derived with `at($step * $period)` — an explicit timestamp from the injected clock, never the engine's internal clock. | Totp → verify steps 3–6; Adaptation Notes → TOTP engine |
-| **JC-5** | `provisioningUri` is built by string construction, not `getProvisioningUri()` | otphp omits parameters equal to its defaults; the doc pins the exact URI including `algorithm`, `digits`, and `period`. URI formatting is not protocol derivation, so building it here does not violate the delegation rule. | Totp → provisioningUri; TOTP — Enrollment case |
+| **JC-5** | `provisioningURI` is built by string construction, not `getProvisioningUri()` | otphp omits parameters equal to its defaults; the doc pins the exact URI including `algorithm`, `digits`, and `period`. URI formatting is not protocol derivation, so building it here does not violate the delegation rule. | Totp → provisioningURI; TOTP — Enrollment case |
 | **JC-6** | `opaque()` (empty-permitting) validators on password/token/code parameters | The doc types them "string" and pins their failures to core error types. `CTGValidator::string()` rejects `''` and would turn those into 400 parameter failures. | Endpoint Layer → Parameters; Password Policy |
 | **JC-7** | ~~Ids ride as query parameters on singular item paths~~ — **withdrawn; no longer a spec decision** | The user ruled this form normative for every implementation and the design doc's endpoint table now states it outright, so it is conformance rather than latitude. See [Item endpoints](#item-endpoints). | Endpoint Layer → Endpoint Table (amended) |
-| **JC-8** | `$data` is the PHP property; `details` is the envelope key | CTG error convention names the payload `data`; the doc names the wire field `details`. `toHttpError` renames at the boundary. | Error Structure; CTG code style |
+| **JC-8** | `$data` is the PHP property; `details` is the envelope key | CTG error convention names the payload `data`; the doc names the wire field `details`. `toHTTPError` renames at the boundary. | Error Structure; CTG code style |
 | **JC-9** | `status` is `VARCHAR`, not `ENUM`; no foreign keys | An unrecognized stored status must be readable and must not be rewritten; a mid-cascade `adminDeleteUser` failure must leave a stripped-but-present account. Both states are unrepresentable under `ENUM` / `ON DELETE` constraints. | Status Values; Administration — Users (cascade-before-delete case) |
 | **JC-10** | Timestamps are `int` everywhere — never `DateTimeImmutable` | "A `timestamp` is an integer count of seconds since the Unix epoch." | Data Shapes |
 | **JC-11** | `JWT::$leeway` is set wide and restored, and time checks are re-done here | php-jwt validates `exp`/`iat` inside `decode`, ahead of the issuer and audience checks the doc orders before them; the engine offers no switch. | Adaptation Notes → JWT engine |
@@ -3346,7 +3411,7 @@ reclaimed.
 | **JC-13** | `CTGUserbaseEndpoint::_getContentType()` override enforces JSON-only | api-server accepts `application/x-www-form-urlencoded`; the doc rejects it. Interim; api-server TODO item 4. | Request and Response Shapes |
 | **JC-14** | Storage-generated `CHAR(32)` random-hex ids | The `insert` contracts return the id, so generation is storage-private. Unguessable ids also matter for `/me/session?id=`. Release Gate 1's grep-for-randomness rule is satisfied because storage classes are substitutable contracts. | UserStorage / RefreshTokenStorage `insert`; Release Gates 1 |
 | **JC-15** | Contracts keep their design-doc names (`Clock`, `UserStorage`, …) without the `CTG` class prefix | They live in the dedicated `CTG\Userbase\Interfaces` namespace, and a 1:1 name match with the doc's port table is what makes the surface auditable. Every non-interface class does carry the prefix. | Required — Ports table; CTG code style |
-| **JC-16** *(flagged)* | `CTGAdminOperations` binds `CTGAuthOperations` and delegates the attempt-delay policy and the shared email/password validation to it | `bootstrapAdmin` must apply `checkAttempt` and must validate email and password, but the doc defines `checkAttempt` exactly once, under Auth Flows. The alternatives are duplicating the rule in two classes or lifting it into a third — both worse. This is a binding the doc does not name, so it is flagged rather than assumed. | bootstrapAdmin steps 2 and 5 (attempt policy under the fixed identifier `"bootstrap"`; "validate `password` against the password policy"); adminCreateUser step 1; Attempt Delay Policy |
+| **JC-16** *(flagged)* | `CTGAdminOps` binds `CTGAuthOps` and delegates the attempt-delay policy and the shared email/password validation to it | `bootstrapAdmin` must apply `checkAttempt` and must validate email and password, but the doc defines `checkAttempt` exactly once, under Auth Flows. The alternatives are duplicating the rule in two classes or lifting it into a third — both worse. This is a binding the doc does not name, so it is flagged rather than assumed. | bootstrapAdmin steps 2 and 5 (attempt policy under the fixed identifier `"bootstrap"`; "validate `password` against the password policy"); adminCreateUser step 1; Attempt Delay Policy |
 | **JC-17** *(flagged)* | One shared configuration map, consumed by both operation constructors, each validating the keys it uses | A value like `password_min_length` must mean one thing across `register` and `adminCreateUser`; two maps would let them drift. Recommended and specified as such, but it is a spec-level structuring choice the doc does not make. | Configuration; Auth Flows → Construction |
 | **JC-18** *(flagged)* | The thirteen mail event names are constants **on the `Mailer` interface**, not on a separate holder class | The names are the contract between the library and whatever the caller binds, so an implementer writing a mailer has them in the one file they are already opening, and `Mailer::EVENTS` is available for an exhaustiveness assertion. The alternative — a `CTGMailEvents` holder in the root namespace — was rejected as a class that exists only to hold thirteen strings the interface could carry. Flagged because the doc names no constant surface either way. | Mail Events (the closed event set) |
 | **JC-19** | `group_ids` entries and `$groupRecord['id']` are PHP `int` above the storage boundary, cast once in the storage class | The doc types them `int`. `hasPermissionOver` intersects two lists, and PDO returns integer columns as strings under some drivers, so a `"7"` would silently fail to overlap `7`. One guard at the boundary instead of one in every predicate. | Data Shapes → Group record; `hasPermissionOver` |
@@ -3384,7 +3449,7 @@ and reach the endpoint layer as a non-`CTGUserbaseError` throwable → 500
 `"Internal error"`.
 
 **RQ-5 — the caller's ip has no api-server accessor.** **Confirmed:**
-`CTGUserbaseHttp::clientIp()` reads `$_SERVER['REMOTE_ADDR']` at the
+`CTGUserbaseHTTP::clientIp()` reads `$_SERVER['REMOTE_ADDR']` at the
 endpoint layer only. The core still receives the ip as an opaque value
 and never reads request-global state, so Core Concept 1 holds. A
 `Request.ip()` accessor remains a natural companion to the pending
@@ -3392,7 +3457,7 @@ and never reads request-global state, so Core Concept 1 holds. A
 
 **RQ-6 — api-server has no `success:false` response factory.**
 **Confirmed:** direct emission plus `exit`, isolated to
-`CTGUserbaseHttp::failure()`, with `toHttpError` kept pure. Filed as
+`CTGUserbaseHTTP::failure()`, with `toHTTPError` kept pure. Filed as
 api-server TODO item 3.
 
 **RQ-7 — the design doc contradicted itself on `REFRESH_TOKEN_REUSED`.**
@@ -3400,7 +3465,7 @@ api-server TODO item 3.
 gone. The whole refresh-failure family is 401
 `"Authorization token required"`, as this spec's mapping already had it.
 
-**RQ-8 — `mfaDisable` and `requestEmailChange` as `RECOVERY_CODE_USED`
+**RQ-8 — `disableMFA` and `requestEmailChange` as `RECOVERY_CODE_USED`
 dispatchers.** **Resolved in the design doc:** the step lists now carry
 the dispatch explicitly, matching the Mail Events table. All **four**
 flows that can consume a recovery code dispatch
@@ -3410,12 +3475,12 @@ and dispatches nothing:
 
 | Flow | Dispatches on the recovery-code branch |
 |------|----------------------------------------|
-| `mfaVerify` | yes |
+| `verifyMFA` | yes |
 | `resetPassword` | yes |
-| `mfaDisable` | yes |
+| `disableMFA` | yes |
 | `requestEmailChange` | yes |
 
-**RQ-9 — `mfaConfirm` has no attempt delay and no failure cap.**
+**RQ-9 — `confirmMFA` has no attempt delay and no failure cap.**
 **Confirmed:** implemented exactly as written. The caller is already
 authenticated, already holds `mfa:manage`, and already holds the staged
 secret, so there is nothing a rate limit there would protect.
@@ -3434,11 +3499,11 @@ identity cipher, counting hasher (with the deliberate space in
 `"hash: dummy"` preserved), parameter-parity hasher, and `CTGFixedGrants`
 for the scoped-authority actors. No
 database, no HTTP server. The endpoint cases are request-shape-in /
-response-shape-out: they call `toHttpError`, the cookie helpers, and the
+response-shape-out: they call `toHTTPError`, the cookie helpers, and the
 handler closures directly.
 
 **Staging suite** — `ctg-php-staging` MySQL 8.0 container as the fixture,
-with the real `CTGMysql*Storage` classes against `schema/mysql.sql`. The
+with the real `CTGMySQL*Storage` classes against `schema/mysql.sql`. The
 clock and random source stay fake even in staging so TOTP, expiry, and
 exact-token cases remain assertable; the mailer stays a recording double.
 Because this package has composer runtime dependencies, the staging image
@@ -3452,8 +3517,8 @@ this amendment and are the ones a PHP implementation can fail quietly:
   for `scoped_permissions` across `src/`. Every hit must be inside
   `CTGPermissionService::hasPermissionInAnyForm`,
   `hasPermissionOver`, `mayGrant`'s scoped branch, or one of the two
-  filtered listings in `CTGAdminOperations`. A hit anywhere else is the
-  gate failing. In particular **no method of `CTGAuthOperations` reads
+  filtered listings in `CTGAdminOps`. A hit anywhere else is the
+  gate failing. In particular **no method of `CTGAuthOps` reads
   `scoped_permissions` at all** — every self-service check is targetless
   and the file should contain zero occurrences of the string. That is
   the sharpest form of the audit available here, because it is a
@@ -3534,10 +3599,10 @@ dependencies.
    `bin2hex`, recovery-code `normalize`; and `Util\CTGBase32Codec`,
    built here rather than at step 12 because step 6 is bound against it.
    Validate it against the RFC 4648 §10 vectors before going further.
-5. `CTGJwtService` — eager key and algorithm validation, `issue`,
+5. `CTGJWTService` — eager key and algorithm validation, `issue`,
    `verify` with the ten ordered checks, `activeKeyId`; php-jwt wired
    with a single-element allowlist.
-6. `CTGTotpService` — `generateSecret`, `provisioningUri`, `verify`;
+6. `CTGTOTPService` — `generateSecret`, `provisioningURI`, `verify`;
    validate against the RFC 6238 Appendix B vectors before going further.
 7. `CTGRecoveryCodeService`.
 8. `CTGPermissionService` — reserved roles (both unscoped) and the
@@ -3549,9 +3614,9 @@ dependencies.
    `mayGrant` with its form parameter, `mayDelegateRole`, and
    `mayDelegateGroup`.
 9. `CTGTokenLifecycle`.
-10. `CTGAuthOperations` — attempt delay policy, then `startSession` /
+10. `CTGAuthOps` — attempt delay policy, then `startSession` /
     `renewSession`, then the core flows in dependency order.
-11. `CTGAdminOperations` — `_requireAnyForm` and `_requireOver` first,
+11. `CTGAdminOps` — `_requireAnyForm` and `_requireOver` first,
     because every target-ful operation below is written against them.
     Then registry CRUD with its cascades; then role CRUD with the
     required `scoped` flag, the per-form union check, and the
@@ -3566,15 +3631,15 @@ dependencies.
 12. `CTG\Userbase\Util` — `CTGSystemClock`, `CTGSystemRandom`,
     `CTGPasswordHasher`, `CTGSodiumSecretCipher`. `CTGBase32Codec` was
     already built at step 4.
-13. `schema/mysql.sql` and the nine `CTGMysql*Storage` classes.
-    `CTGMysqlGroupStorage` and the three new `UserStorage` /
+13. `schema/mysql.sql` and the nine `CTGMySQL*Storage` classes.
+    `CTGMySQLGroupStorage` and the three new `UserStorage` /
     `GroupStorage` methods carry the whole of this amendment's SQL risk:
     `listByGroups`'s `EXISTS` predicate, the junction reconciliation
     behind `users.update(['group_ids' => …])`, the `group_ids` assembly
     query and its ascending order, and the group-side
     `removeRoleFromAll`'s LIKE-escape argument.
 14. Endpoint layer — `CTGUserbaseValidators`, `CTGUserbaseCookie`,
-    `CTGUserbaseHttp`, `CTGUserbaseEndpoint`, then the 28 endpoint
+    `CTGUserbaseHTTP`, `CTGUserbaseEndpoint`, then the 28 endpoint
     scripts in table order.
 15. Conformance suite — every case in the design doc, against the
     doubles; then the staging suite against the container.
