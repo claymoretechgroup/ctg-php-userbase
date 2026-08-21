@@ -1,11 +1,11 @@
 # ctg-php-userbase — PHP Implementation Specification
 
-Stage 2 artifact. Implements
-`design-docs/userbase-design-doc.md` ("CTG Userbase", as amended
-2026-08-21 to add groups and scoped roles) — **the sole behavioral
+Stage 2 artifact. Implements `design-docs/userbase-design-doc.md`
+("CTG Userbase") at commit **`dd4b436`** — **the sole behavioral
 authority**. Every behavior in this
 spec traces to a section of that document; sections are cited by name
-rather than by line number, because the document is still being amended. Where this spec makes a decision the design
+rather than by line number, because the document is still being amended,
+which is why the commit is named here rather than a date. Where this spec makes a decision the design
 doc left to the language spec, the decision is recorded in
 [Language-Specific Decisions](#language-specific-decisions) with the
 design-doc section that authorizes it.
@@ -34,7 +34,9 @@ block that declares it. Three deliberate exemptions:
 - The `CTG\Userbase\Testing` doubles each expose
   `init(array $config = []): static` alongside a no-argument
   constructor, so a case can write either `new CTGFixedClock()` or
-  `CTGFixedClock::init()`.
+  `CTGFixedClock::init()`. `CTGFixedGrants` is **not** an exemption: it
+  is not a contract implementation, but it is instantiable and carries
+  both, for the reason given where it is declared.
 
 ### Namespace map
 
@@ -43,7 +45,7 @@ block that declares it. Three deliberate exemptions:
 | `CTG\Userbase` | `CTGUserbaseError`, and the shared result shapes (documented array shapes, not classes) |
 | `CTG\Userbase\Services` | The five core services plus the two operation classes |
 | `CTG\Userbase\Interfaces` | The fourteen substitutable contracts |
-| `CTG\Userbase\Util` | Default production implementations of the non-storage contracts |
+| `CTG\Userbase\Util` | Default production implementations of the non-storage contracts, plus `CTGBase32Codec` |
 | `CTG\Userbase\Storage` | The nine MySQL storage classes, over `CTGDB` |
 | `CTG\Userbase\Endpoints` | The HTTP surface, bound to `ctg-php-api-server` |
 | `CTG\Userbase\Testing` | The conformance test doubles (shipped, not dev-only) |
@@ -367,7 +369,9 @@ class CTGTotpService
 
     // CONSTRUCTOR :: ARRAY -> $this
     // Consumes: totp_digits, totp_period, totp_algorithm, totp_window,
-    //           totp_issuer_label, clock, random
+    //           totp_issuer_label, clock, random, base32
+    // NOTE: `base32` is a CTGBase32Codec instance, injected like every
+    //       other Util citizen — never constructed in here
     public function __construct(array $config);
 
     // :: VOID -> STRING
@@ -703,6 +707,10 @@ class CTGAdminOperations
     public function createPermission(array $input): array;
 
     // :: {actor:ARRAY, name:STRING, new_name:STRING} -> permissionEntry  [permissions:update]
+    // NOTE: validates BOTH `name` and `new_name` against the permission
+    //       string rule as step 1 — before the reserved check and
+    //       before any registry lookup. A malformed `name` is
+    //       INVALID_ARGUMENT, never PERMISSION_NOT_FOUND.
     public function updatePermission(array $input): array;
 
     // :: {actor:ARRAY, name:STRING} -> {status:STRING}                [permissions:delete]
@@ -780,6 +788,29 @@ class CTGPasswordHasher implements Interfaces\PasswordHasher
     public function dummyHash(): string;
     // Static Factory Method :: ARRAY -> ctgPasswordHasher
     public static function init(array $config): static;
+}
+
+class CTGBase32Codec
+{
+    // RFC 4648 §6 alphabet, uppercase, no padding
+    public const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+    // CONSTRUCTOR :: ARRAY -> $this
+    // Consumes nothing; the config argument exists so the class is
+    // constructed like every other Util citizen
+    public function __construct(array $config = []);
+
+    // :: STRING -> STRING
+    // Raw octets to uppercase unpadded base32
+    public function encode(string $bytes): string;
+
+    // :: STRING -> STRING
+    // Uppercase unpadded base32 to raw octets
+    // NOTE: throws INVALID_ARGUMENT on a character outside ALPHABET
+    public function decode(string $text): string;
+
+    // Static Factory Method :: ARRAY -> ctgBase32Codec
+    public static function init(array $config = []): static;
 }
 
 class CTGSodiumSecretCipher implements Interfaces\SecretCipher
@@ -896,10 +927,6 @@ class CTGUserbaseHttp
     // WARNING: terminates the request — see Failure Emission
     public function failure(CTGUserbaseError $e, array $headers = []): never;
 
-    // :: ctgRequest -> ARRAY
-    // { ip, user_agent } for the current request
-    public static function device(CTGRequest $request): array;
-
     // :: VOID -> STRING|NULL
     public static function clientIp(): ?string;
 
@@ -992,7 +1019,7 @@ class CTGCountingHasher    implements Interfaces\PasswordHasher { public functio
 class CTGParityHasher      implements Interfaces\PasswordHasher { }
 class CTGIdentityCipher    implements Interfaces\SecretCipher   { }
 class CTGRecordingMailer   implements Interfaces\Mailer         { public function sent(): array; public function throwOnSend(bool $on): static; }
-class CTGFixedGrants { /* claim-set builder — see below; not a contract implementation */ }
+class CTGFixedGrants       { /* claim and grant fixtures — see below; not a contract implementation */ }
 class CTGMemoryUserStorage         implements Interfaces\UserStorage {
     // NOTE: holds memberships itself and has no referential integrity,
     //       so it must do by hand what the MySQL binding's foreign keys
@@ -1010,6 +1037,11 @@ class CTGMemoryUserStorage         implements Interfaces\UserStorage {
 }
 class CTGMemoryRoleStorage         implements Interfaces\RoleStorage         { public function calls(string $method): int; }
 class CTGMemoryGroupStorage        implements Interfaces\GroupStorage {
+    // NOTE: assigns storage-assigned integer ids that are STABLE within
+    //       a case — a counter reset at construction, not a hash or a
+    //       random — because conformance asserts a token's group_ids
+    //       claim by value. findByName enforces name uniqueness and
+    //       insert returns the id it assigned, per the contract.
     // :: STRING -> INT
     public function calls(string $method): int;
     // :: VOID -> [INT]
@@ -1038,20 +1070,39 @@ namespace CTG\Userbase\Testing;
 
 class CTGFixedGrants
 {
+    // CONSTRUCTOR :: ARRAY -> $this
+    // Consumes: issuer?, audience?, scope? — the claim-envelope
+    //           defaults every claims() call inherits
+    public function __construct(array $config = []);
+
     // :: {permissions?:[STRING], scoped_permissions?:[STRING],
     //     group_ids?:[INT], sub?:STRING, scope?:STRING} -> ARRAY
     // Returns a full claim array. Every absent list defaults to [],
     // never to an absent key — the Three List Claims Are Always
     // Present rule holds for fixtures too, so a case that means
     // "absent" must delete the key deliberately.
-    public static function claims(array $parts = []): array;
+    public function claims(array $parts = []): array;
 
     // :: {permissions?:[STRING], scoped_permissions?:[STRING],
     //     group_ids?:[INT]} -> grants
     // The three-key Grants array, for handing straight to issue()
-    public static function grants(array $parts = []): array;
+    public function grants(array $parts = []): array;
+
+    // Static Factory Method :: ARRAY -> ctgFixedGrants
+    public static function init(array $config = []): static;
 }
 ```
+
+It is **instantiable, with instance methods and an `init`**, like every
+other `Testing` citizen. Making it all-static was considered and
+refused: the two exemptions from the `init` rule elsewhere in this spec
+(`CTGUserbaseCookie`, `CTGUserbaseValidators`) are pure functions of
+their arguments with nothing a deployment could configure, whereas a
+claim envelope carries an issuer, an audience, and a scope that a case
+may want to fix once and reuse. Holding those on a constructed instance
+is what keeps a case from repeating them, and it keeps the `Testing`
+namespace uniform: every class in it is constructed and passed, none is
+reached for statically.
 
 It exists for the same reason the `calls()` surface does: the design
 doc's scoped cases name actors like "`scoped_ua` holds `users:read` and
@@ -1110,7 +1161,15 @@ HOTP/TOTP algorithm"; Adaptation Notes).
 | `ctg/php-test` | `^2.2` dev | conformance + staging suites | CTG standard |
 
 **Nothing else.** No PSR interfaces, no UUID package, no mail library, no
-framework.
+framework, and **no base32 package** — including
+`ParagonIE\ConstantTime\Base32`, which arrives as a transitive
+dependency of otphp and is deliberately not used. The suspension is for
+exactly two packages, each because the design doc mandates delegating a
+protocol; base32 is an alphabet and a bit-regrouping loop, so it is
+`Util\CTGBase32Codec` (see Engine Bindings → TOTP). Relying on
+a transitive dependency would also mean a package we do not pin could
+change `generateSecret`'s output, which conformance asserts
+byte-for-byte.
 
 ### composer.json
 
@@ -1127,9 +1186,13 @@ Package name follows the sibling convention (`ctg/php-db`,
     "autoload": {
         "psr-4": {
             "CTG\\Userbase\\": "src/",
-            "CTG\\Test\\": "lib/ctg-php-test/src/",
             "CTG\\DB\\": "lib/ctg-php-db/src/",
             "CTG\\ApiServer\\": "lib/ctg-php-api-server/src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "CTG\\Test\\": "lib/ctg-php-test/src/"
         }
     },
     "require": {
@@ -1140,9 +1203,21 @@ Package name follows the sibling convention (`ctg/php-db`,
         "ext-sodium": "*",
         "firebase/php-jwt": "^6.10",
         "spomky-labs/otphp": "^11.3"
+    },
+    "require-dev": {
+        "ctg/php-test": "^2.2"
     }
 }
 ```
+
+`ctg/php-test` is **`require-dev`**, and `CTG\Test\` is mapped in
+**`autoload-dev`**, because it is the test framework and nothing in
+`src/` references it. The dependency table already marks it `dev`; this
+is the manifest saying the same thing, so that installing this package
+into an application does not put a test framework on its autoloader.
+`CTG\Userbase\Testing` is **not** dev-only and stays in `autoload` — the
+doubles ship, because a downstream package binding these ports writes
+its own cases against them.
 
 Sibling CTG libraries are vendored under `lib/` and mapped by PSR-4, the
 same arrangement `ctg-php-db` and `ctg-php-api-server` already use for
@@ -1165,7 +1240,8 @@ ctg-php-userbase/
 │   │                     CTGTokenLifecycle, CTGAuthOperations,
 │   │                     CTGAdminOperations)
 │   ├── Util/            (CTGSystemClock, CTGSystemRandom,
-│   │                     CTGPasswordHasher, CTGSodiumSecretCipher)
+│   │                     CTGPasswordHasher, CTGSodiumSecretCipher,
+│   │                     CTGBase32Codec)
 │   ├── Storage/         (9 CTGMysql*Storage)
 │   ├── Endpoints/       (CTGUserbaseCookie, CTGUserbaseHttp,
 │   │                     CTGUserbaseEndpoint, CTGUserbaseValidators)
@@ -1352,6 +1428,7 @@ option under Ports → binding requirement.
 | `random` | `Interfaces\RandomSource` | both |
 | `hasher` | `Interfaces\PasswordHasher` | both |
 | `cipher` | `Interfaces\SecretCipher` | `CTGAuthOperations` |
+| `base32` | `Util\CTGBase32Codec` | `CTGTotpService` |
 | `mailer` | `Interfaces\Mailer` | both |
 | `users`, `roles`, `groups`, `permissions`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `login_attempts`, `used_jtis` | the nine storage contracts | both |
 
@@ -1362,6 +1439,12 @@ tables (`user_groups` and `user_group_members`); that is a fact about
 Nine storage contracts, ten tables.
 | `jwt`, `totp`, `permission_service`, `recovery`, `token_lifecycle` | the five core services | both |
 | `auth_operations` | `CTGAuthOperations` | `CTGAdminOperations` only |
+
+`CTGTotpService` checks `base32` the same way it checks `clock` and
+`random`: `instanceof Util\CTGBase32Codec`, `INVALID_ARGUMENT` naming it
+when absent. It is a concrete class rather than an interface — there is
+one correct base32 and nothing to substitute — but it is bound and
+checked like a contract so that no service constructs it.
 
 Each constructor checks the bindings **it** consumes with `instanceof`
 and throws `INVALID_ARGUMENT` **naming the absent binding** in `msg`
@@ -1482,6 +1565,13 @@ it is an `int`. `user_id` on the two membership operations is a
 | `clearRefreshCookie()` | `CTGUserbaseCookie::clearRefreshCookie(): string` |
 | `readRefreshCookie(cookie_header_value)` | `CTGUserbaseCookie::readRefreshCookie(?string): ?string` |
 | Endpoint definitions | one script per row — [Endpoint File Layout](#endpoint-file-layout) |
+
+`updatePermission` is the one administration operation whose **step
+order** the spec restates, because it is observable and easy to invert:
+validate `name` and `new_name` (`INVALID_ARGUMENT`), then the reserved
+check (`PERMISSION_RESERVED`), then `findByName` (`PERMISSION_NOT_FOUND`),
+then the `new_name` collision check (`PERMISSION_ALREADY_EXISTS`), then
+the rename and its cascade into roles.
 
 ---
 
@@ -1783,9 +1873,38 @@ otphp's `leeway` parameter is **not** used: it returns a boolean and
 would hide which step matched, which the replay ledger
 (`totp_last_step`) depends on. See [JC-4](#language-specific-decisions).
 
-`generateSecret` is `$this->_random->bytes(20)` base32-encoded per RFC
-4648, uppercase, unpadded, via the encoder otphp already ships
-(`ParagonIE\ConstantTime\Base32`, a transitive dependency of otphp).
+`generateSecret` is
+`$this->_base32->encode($this->_random->bytes(20))` — twenty raw octets
+rendered per RFC 4648 §6, uppercase and unpadded, by the injected
+`Util\CTGBase32Codec`.
+
+**The codec is ours, not otphp's.** otphp ships
+`ParagonIE\ConstantTime\Base32` as a transitive dependency, and reaching
+for it would make a package this spec does not pin part of our public
+behavior: the pinned-dependency table names exactly two packages, each
+because the design doc *mandates* delegating a protocol, and base32 is
+not one of those. It is a 32-character alphabet and a bit-regrouping
+loop — the standard library can do it, so under the CTG zero-dependency
+rule it does. A transitive dependency is also not a dependency we
+control: otphp is free to drop or replace it in a patch release, and
+`generateSecret`'s output is asserted byte-for-byte by conformance
+cases.
+
+`CTGBase32Codec` is a `Util` citizen and obeys the `Util` guardrail
+without exception: it is **instantiable**, constructed by the caller,
+passed into `CTGTotpService` by the configuration map, and never reached
+for statically from inside a service. It has no state to speak of, which
+is exactly the argument that would make it a static helper — and that
+argument is refused here for the same reason it is refused for
+`CTGSystemClock`, which also has no state. Substitutability is a
+property of the binding, not of whether the class happens to need a
+field.
+
+No test double is specified for it. The codec is a total,
+deterministic function of its input with no clock, no randomness, and no
+storage, so there is nothing a double could vary; conformance asserts
+its output directly against the RFC 4648 §10 vectors, and every case
+that reaches it through `CTGTotpService` uses the real one.
 
 `provisioningUri` builds the doc's exact string rather than calling
 otphp's `getProvisioningUri()`, which omits parameters that equal its own
@@ -1844,6 +1963,7 @@ utility class:
 | SHA-256 hex | `hash('sha256', $value)` — 64 lowercase hex |
 | constant-time compare | `hash_equals()` — everywhere, never `===` on secret material |
 | hex encode | `bin2hex()` |
+| base32 | **not** a private helper — `Util\CTGBase32Codec`, injected into `CTGTotpService`. It is the one encoding here whose output is part of the observable surface (`generateSecret`, and therefore the provisioning URI), so it is a bound, substitutable citizen rather than a private static like the four above. |
 | code-point length | `mb_strlen($p, 'UTF-8')` — Unicode code points, not octets |
 | Unicode classes | `preg_match('/\p{Lu}/u')`, `/\p{Ll}/u`, `/\p{Nd}/u`, and "neither letter nor digit nor whitespace" as `/[^\p{L}\p{N}\s]/u` |
 
@@ -1877,16 +1997,30 @@ public function effectiveRoles(array $roleNames, array $groupIds): array
    already violated the record shape.
 3. Deduplicate keeping the **first** occurrence, then `array_values`.
 
-Dedup keeping first occurrence is `array_values(array_unique($all))` —
-`array_unique` preserves the first occurrence and the original keys, so
-the `array_values` is not cosmetic.
+Dedup keeping first occurrence is
+`array_values(array_unique($all, SORT_STRING))` — `array_unique`
+preserves the first occurrence and the original keys, so the
+`array_values` is not cosmetic. The sort flag is written out even though
+`SORT_STRING` is the default, because the companion call in
+`resolveGrants` needs `SORT_REGULAR` over a list of `int` and the two
+sitting a few lines apart with one flag stated and the other implied is
+how the wrong one gets copied.
 
 ```php
 // :: [STRING], [INT] -> grants
 public function resolveGrants(array $roleNames, array $groupIds): array
 ```
 
-1. `$effective = $this->effectiveRoles($roleNames, $groupIds)`.
+1. Canonicalize the membership **first**:
+
+   ```php
+   $ids = array_values(array_unique($groupIds, SORT_REGULAR));
+   sort($ids);   // deduplicated and rendered ascending by id (the set rule)
+   ```
+
+   Then `$effective = $this->effectiveRoles($roleNames, $ids)` — the
+   canonical list, not the stored one, so role resolution order does not
+   vary with the order storage returned..
 2. Partition `$effective` in place into the unscoped names and the
    scoped names, preserving `$effective`'s order **within each part**.
    A reserved role is unscoped (`RESERVED_ROLE_SCOPED`). A name that
@@ -1898,12 +2032,30 @@ public function resolveGrants(array $roleNames, array $groupIds): array
    claim JSON-encodes as an object.
 5. Return
    `['permissions' => $permissions, 'scoped_permissions' => $scoped,
-     'group_ids' => array_values(array_unique($groupIds))]`.
+     'group_ids' => $ids]` — the same canonical list steps 1–4 used.
 
-The stored membership is **echoed, not filtered**: an id naming no group
-stays in `group_ids` exactly as stored. A read path does not repair
-storage, and the same posture already governs unknown role names and
-unrecognized statuses.
+**The set rule.** Membership is a *set*, not an ordered list: nothing
+reads the order of `group_ids`, and the only question ever asked of it
+is whether two lists intersect. Rendering it in one canonical order —
+ascending by id, duplicates removed — makes two tokens for the same
+memberships byte-identical whatever order storage returned, which is
+what lets a conformance case pin the claim exactly. The design doc's
+case is `resolveGrants(["reader"], [5, 1])` → `group_ids` is `[1, 5]`,
+**not** `[5, 1]`.
+
+`sort()` on a list of `int` compares numerically, which is why
+[JC-19](#language-specific-decisions)'s cast at the storage boundary is
+load-bearing here too: a list of numeric *strings* would sort
+lexicographically and put `10` before `9`. `SORT_REGULAR` on
+`array_unique` is explicit for the same reason — its default is
+`SORT_STRING`, which would collapse nothing here but would compare the
+wrong way if the cast were ever missed.
+
+The membership is **canonicalized, not filtered**: an id naming no group
+survives canonicalization and stays in `group_ids`. A read path does not
+repair storage, and the same posture already governs unknown role names
+and unrecognized statuses. Reordering is not repair — no id is added,
+removed, or resolved by it.
 
 *Where the unknown-group rule is reachable.* Under the MySQL binding it
 is not: `fk_members_group` makes a membership naming a nonexistent group
@@ -1964,10 +2116,23 @@ be inferred from the signature.
 
 `mayDelegateRole` is the only predicate in the family that reads
 storage: it must know both what the role confers **and** whether the
-role is scoped, so it reads the role definition and passes
-`$role['scoped']` as `mayGrant`'s third argument. A reserved role
-resolves to `RESERVED_ROLE_SCOPED` without a storage read. An
-unresolvable name confers `[]` and is delegable by anyone.
+role is scoped, so it reads the role definition and passes the role's
+form as `mayGrant`'s third argument. The binding of that argument is
+three-way and is stated in full because two of the three branches never
+read a row:
+
+| `roles.findByName($name)` | `scoped` passed to `mayGrant` |
+|---------------------------|-------------------------------|
+| a reserved name (`admin`, `user`) | `RESERVED_ROLE_SCOPED` (false), with **no** storage read |
+| a stored role | `$role['scoped']` |
+| `null` — an unresolvable name | **`false`** |
+
+The `null` branch is `false` rather than "unspecified": the name
+confers `[]`, `mayGrant` returns true over an empty list in either form,
+and the third argument is therefore not observable — but it still has to
+be *a* value, and passing the global form keeps the branch from being a
+place where a later edit could quietly widen something. An unresolvable
+name, and a role that confers nothing, are delegable by anyone.
 `mayDelegateGroup` reads role storage only through `mayDelegateRole`,
 never the target user, and never writes.
 
@@ -2046,7 +2211,8 @@ read is introduced by scoping" a property of the signature.
 
 | Form | Operations | First step |
 |------|-----------|-----------|
-| **Targetless** | `listRoles`, `createRole`, `updateRole`, `deleteRole`, `listPermissions`, `createPermission`, `updatePermission`, `deletePermission`, `createGroup`, `adminCreateUser`, `bootstrapAdmin` (secret-gated) | `hasPermission` — a scoped permission never satisfies it |
+| **Targetless (installation)** | `listRoles`, `createRole`, `updateRole`, `deleteRole`, `listPermissions`, `createPermission`, `updatePermission`, `deletePermission`, `createGroup`, `adminCreateUser`, `bootstrapAdmin` (secret-gated) | `hasPermission` — a scoped permission never satisfies it |
+| **Targetless (self-service)** | `getProfile`, `updateProfile`, `changePassword`, `requestEmailChange`, `mfaSetup`, `mfaConfirm`, `mfaDisable`, `listSessions`, `revokeSession`, `revokeOtherSessions` | `hasPermission` — same predicate, same reason |
 | **Target-ful** | `adminGetUser`, `adminUpdateUser`, `adminDeleteUser`, `getGroup`, `updateGroup`, `deleteGroup`, `addGroupMember`, `removeGroupMember` | `_requireAnyForm`, then `_requireOver` after the load |
 | **Filtered listing** | `adminListUsers`, `listGroups` | narrow the result rather than refuse |
 
@@ -2057,6 +2223,58 @@ user who does not exist yet is in no group, so a scoped-only holder of
 
 `bootstrapAdmin` is unchanged — it is secret-gated and has no actor, so
 neither stage applies to it.
+
+**Every self-service operation on `CTGAuthOperations` is targetless.**
+Its subject is `actor.sub` — the caller themselves — which is not a
+target a scope could be measured against, so the check is a plain
+`hasPermission` as step 0, **before** `$this->_users->findById($actor['sub'])`:
+
+```php
+if (!$this->_permissions->hasPermission($actor, 'profile:read')) {
+    throw new CTGUserbaseError('PERMISSION_DENIED');
+}
+$user = $this->_users->findById($actor['sub']);
+```
+
+`_requireAnyForm` and `_requireOver` are **not** used by any of the ten,
+and `CTGAuthOperations` does not hold them — they are private to
+`CTGAdminOperations`. The consequence is the one the design doc states
+outright: one of the six reserved `user` permissions composed into a
+**scoped** role confers nothing at all. A user whose only `profile:read`
+arrives scopewise is refused `PERMISSION_DENIED` by `getProfile`, and
+user storage is never read. That is a configuration mistake failing
+closed, not a scoped grant applying within the user's own groups — the
+alternative reading, in which a self-service permission is satisfied
+because the caller trivially shares every group with themselves, would
+make `scoped` mean nothing for the whole `user` family.
+
+The `mfa_pending` challenge token satisfies none of them, since all
+three of its lists are empty; the ten are reachable only from a `full`
+scope token, which is the endpoint layer's job and unchanged.
+
+### The group-definition gates
+
+Membership is not the only place a group operation carries a second gate
+beyond the permission check. All three definition operations do, and
+each sits at a different position relative to `_requireOver`, which is
+the part an implementation gets wrong silently:
+
+| Operation | Subset-Rule gate | Position |
+|-----------|------------------|----------|
+| `createGroup` | `mayDelegateRole($actor, $r)` for **every submitted** `$r` | No `_requireOver` at all — `createGroup` is targetless, so the gate follows a plain `hasPermission($actor, 'groups:create')` and the role-name validation, and precedes the `findByName` uniqueness check |
+| `updateGroup` | `mayDelegateRole($actor, $r)` for every `$r` in **`union(current, submitted)`** | **After** `_requireOver($actor, 'groups:update', $group, [$groupId], 'GROUP_NOT_FOUND')` — the union needs `$group['roles']`, which only exists once the target is loaded |
+| `deleteGroup` | `mayDelegateGroup($actor, $group)` over the group's **current** contents | **After** `_requireOver($actor, 'groups:delete', …)`, and both must pass; either failure is `PERMISSION_DENIED` |
+
+The union, not the delta, for the reason `updateRole` checks the union:
+narrowing a group strips authority from every member at once, so removal
+is guarded exactly as tightly as addition. `updateGroup` applies the
+gate only when `roles` is present in the input — an input carrying only
+`name` touches no authority and needs no Subset-Rule check.
+
+On any failure **nothing is written**: a group carrying a new name and
+its old roles is not a reachable state, so `updateGroup` validates the
+name, resolves every role, and runs the union gate before it writes
+either field.
 
 ### The membership carve-out
 
@@ -2165,14 +2383,29 @@ every member at once. The conformance assertion is
 `$groups->calls('removeRoleFromAll') === 1` — three holders and two
 groups must not produce five calls.
 
-`deleteGroup`'s two steps are **ordered**: the membership cascade runs
-**before** the group row is deleted. The MySQL binding has
-`fk_members_group ON DELETE CASCADE`, so deleting the row first would
-remove the membership rows itself and `removeGroupFromAll` would then
-report `0` — a correct final state reached by a path the conformance
-case (`$users->calls('removeGroupFromAll') === 1`, returning the member
-count) is written to reject. The port call is the contract; the
+`deleteGroup`'s two steps are **ordered by the design doc**: step 1 is
+`users.removeGroupFromAll(group_id)`, step 2 is the group record
+delete (Group Deletion Cascade). This spec's order is therefore plain
+conformance, not a binding decision.
+
+The doc gives the reason, and the MySQL binding is exactly the case it
+names: `fk_members_group ON DELETE CASCADE` means deleting the row first
+would remove the membership rows itself, so `removeGroupFromAll` would
+report `0` — "a storage binding whose group deletion removes memberships
+on its own would otherwise report zero". The final state is the same
+either way; the count is not, and the conformance case
+(`$users->calls('removeGroupFromAll') === 1`, returning the member
+count) is written against the count. The port call is the contract; the
 constraint is the backstop.
+
+The design doc pins the case this covers, and it is worth naming because
+it looks like a gap: a user with `roles: []` who belongs to a group
+conferring `warehouse`, where `warehouse` grants `inventory:write`,
+picks up an `updatePermission` rename at their next token issue and a
+`deletePermission` removal likewise — while the **group record is never
+written**. The conformance assertion is that neither cascade issues a
+write to group storage at all (`$groups->calls('update') === 0`), which
+is the sharp form of "no group-side pass".
 
 The permission cascades deliberately add nothing. A group holds role
 names, never permission strings, so a rename or a delete changes what the
@@ -2366,7 +2599,11 @@ CREATE TABLE login_attempts (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE used_jtis (
-    jti           CHAR(64)        NOT NULL,
+    -- CHAR(32): a jti is bin2hex(random->bytes(16)) — 16 octets, 32 hex
+    -- characters — as a property of how Jwt::issue generates it. CHAR(64)
+    -- is the width of a SHA-256 hex digest, which this column does not
+    -- hold; the two are not interchangeable and the wider one would pad.
+    jti           CHAR(32)        NOT NULL,
     purpose       VARCHAR(32)     NOT NULL,
     user_id       CHAR(32)        NOT NULL,
     failure_count INT UNSIGNED    NOT NULL DEFAULT 0,
@@ -2478,22 +2715,24 @@ which of the two shapes is underneath.
 | JSON list columns | `users.roles`, `roles.permissions`, and `user_groups.roles`: `json_encode` of a **list**; decoded with `json_decode($v, true)` and `array_values`. JSON arrays preserve order, which the doc requires ("leaving that role's other permissions and their order unchanged"). `group_ids` is **not** among them — it is assembled from the junction, below. |
 | `group_ids` element type | Entries are cast to `int` **in the storage class** — `(int) $row['group_id']`. PDO returns integer columns as strings under some drivers, and `hasPermissionOver` intersects that list against the token's, so a `"7"` would silently fail to overlap `7`. One guard, at the boundary. See [JC-19](#language-specific-decisions). |
 | `group_ids` assembly | A **second query**, never a `JSON_ARRAYAGG` or `GROUP_CONCAT` in the row query: `SELECT user_id, group_id FROM user_group_members WHERE user_id IN (…) ORDER BY user_id, group_id ASC`, grouped in PHP. `JSON_ARRAYAGG`'s element order is unspecified in MySQL 8.0 and cannot be pinned with `ORDER BY`, and a `group_ids` whose order varies between reads makes `effectiveRoles`'s output order — which conformance cases assert exactly — non-deterministic. `findById` / `findByEmail` issue the same query for one id. `list` and `listByGroups` issue it once for the whole page, so a page costs two round trips regardless of its size. A user with no rows gets `[]`, never a missing key. |
-| `group_ids` ordering | **Ascending by `group_id`**, always. It is deterministic, it is the same order on every read, and it is the order every conformance case in the design doc happens to state. It is *not* enrolment order — see [JC-23](#language-specific-decisions). |
+| `group_ids` assembly — the empty page | **A page with zero rows skips the second query entirely and returns `[]`.** `IN ()` is a syntax error, exactly as it is in `listByGroups` and `listByIds`, so the same guard applies at the same place: build the id list, return early if it is empty, otherwise query. This is reachable on any `list`/`listByGroups` whose offset is past the end and on `listByGroups` for an actor whose groups nobody is in — both ordinary outcomes, not edge cases, which is why the guard is stated rather than left to the `IN` clause builder. `findById` / `findByEmail` cannot hit it: they return `null` before assembling anything. |
+| `group_ids` ordering | **Ascending by `group_id`**, always — `ORDER BY group_id ASC` on the assembly query, with no `position` column on the junction. This is the design doc's set rule, not a binding choice: membership is a set rendered ascending by id. `resolveGrants` canonicalizes again on its own input, so the two agree by construction rather than by coincidence. See [JC-23](#language-specific-decisions) for why the order comes from the query rather than a stored position. |
 | `roles.scoped` | `TINYINT(1)`, read back as `(bool)` in the storage class. The record shape types it `bool`, so a storage class returning `0`/`1` is non-conforming: `mayDelegateRole` passes it straight into `mayGrant`'s `bool` parameter, and under `strict_types=1` an `int` there is a `TypeError` rather than a silent coercion — which is the good failure, but it is a failure. |
 | `status` column | `VARCHAR`, deliberately **not** `ENUM`: the doc requires an unrecognized stored status (written by a migration or a second writer) to be readable and to fail closed *without being rewritten* (Status Values). `ENUM` would make that state unrepresentable. |
 | `users.list` ordering | `ORDER BY created_at ASC, id ASC` — the doc's stable paging tiebreak. |
+| `LIMIT` / `OFFSET` binding | **Bound as placeholders; `CTGDB` already binds them as integers.** `CTGDBConn::_bindValues` routes every value through `_resolveType`, whose `is_int($value) => [$value, PDO::PARAM_INT]` arm means a PHP `int` is bound `PDO::PARAM_INT` with no annotation at the call site (`ctg-php-db/src/CTGDBConn.php`). That matters because `PDO::PARAM_STR` on a `LIMIT` placeholder emits `LIMIT '50'`, which MySQL rejects — the classic emulated-prepares failure. The storage classes therefore pass `$limit` and `$offset` as plain `int`s and interpolate nothing. `CTGDBQuery`'s builder route is safe by a different mechanism: `limit(int)` / `offset(int)` are `int`-typed setters stored in `?int` properties and interpolated, so a non-integer cannot reach the SQL there either. |
 | `existsWithRole` | `SELECT 1 FROM users WHERE JSON_CONTAINS(roles, JSON_QUOTE(?)) LIMIT 1`. |
-| `listByGroups` | `SELECT u.* FROM users u WHERE EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = u.id AND m.group_id IN (…)) ORDER BY u.created_at ASC, u.id ASC LIMIT ? OFFSET ?` — one placeholder per id. `EXISTS` rather than a `JOIN` so no `DISTINCT` is needed: a user in two of the supplied groups must appear once, and a join that returned them twice would corrupt the page. The predicate is in the `WHERE` clause, driven by `idx_members_group`, so `limit` and `offset` page over the filtered set and a page of 50 is a page of 50. An empty `$groupIds` returns `[]` **without issuing a query** — the contract says an empty list matches nothing, and `IN ()` is a syntax error. |
+| `listByGroups` | `SELECT u.* FROM users u WHERE EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = u.id AND m.group_id IN (…)) ORDER BY u.created_at ASC, u.id ASC LIMIT ? OFFSET ?` — one placeholder per id. `EXISTS` rather than a `JOIN` so no `DISTINCT` is needed: a user in two of the supplied groups must appear once, and a join that returned them twice would corrupt the page. The predicate is in the `WHERE` clause, so `limit` and `offset` page over the filtered set and a page of 50 is a page of 50. The correlated `EXISTS` drives from `PRIMARY KEY (user_id, group_id)` — it probes by `user_id` prefix for each candidate row, which is what the composite key's leading column is for; `idx_members_group` is not what serves this query, it serves `removeGroupFromAll`'s `WHERE group_id = ?`. An empty `$groupIds` returns `[]` **without issuing a query** — the contract says an empty list matches nothing, and `IN ()` is a syntax error. |
 | `removeGroupFromAll` | `DELETE FROM user_group_members WHERE group_id = ?`, returning the affected-row count — which is exactly the number of user records changed, because the primary key makes at most one row per (user, group). One statement, one round trip, no read-modify-write, and no ordering concern: removing an edge cannot disturb the order of the edges that remain. |
 | `removeGroupFromAll` vs the FK | `fk_members_group ON DELETE CASCADE` already removes those rows when the group row is deleted, so in MySQL the explicit call is redundant. **It is still normative and still called.** `CTGAdminOperations::deleteGroup` issues `users.removeGroupFromAll($id)` **before** `groups.delete($id)`, so the count is observed while the rows are still there; the port method is the contract every storage binding implements, `CTGMemoryUserStorage` has no referential integrity and needs it, and the design doc pins a conformance case that counts the call exactly once. Reordering the two — or dropping the call because the FK covers it — makes the count zero and the case fail, which is the case doing its job. |
-| Membership writes | `users.update($id, ['group_ids' => $new])` reconciles the junction inside one transaction: `DELETE FROM user_group_members WHERE user_id = ? AND group_id NOT IN (…)` then `INSERT IGNORE INTO user_group_members (user_id, group_id) VALUES …`. `INSERT IGNORE` is what makes a re-add a no-op at the storage layer, and the composite primary key is what makes `INSERT IGNORE` correct rather than lossy. The operation layer still returns before calling `update` at all on an idempotent no-op, so `calls('update') === 0` holds — the storage-level idempotence is a second line, not the first. A `$new` of `[]` deletes every row for the user; `NOT IN ()` is a syntax error, so the empty case is an unconditional `DELETE … WHERE user_id = ?` with no second clause. |
-| `GroupStorage.removeRoleFromAll` | The `users.removeRoleFromAll` statement with `user_groups` in place of `users` — **including the LIKE-escape argument**. Group role lists hold role names, which legally contain `_`, so the hazard below applies to this statement identically and for the same reason. |
+| Membership writes | `users.update($id, ['group_ids' => $new])` reconciles the junction inside one transaction: `DELETE FROM user_group_members WHERE user_id = ? AND group_id NOT IN (…)` then `INSERT IGNORE INTO user_group_members (user_id, group_id) VALUES …`. `INSERT IGNORE` is what makes a re-add a no-op at the storage layer, and the composite primary key is what makes `INSERT IGNORE` correct rather than lossy. The operation layer still returns before calling `update` at all on an idempotent no-op, so `calls('update') === 0` holds — the storage-level idempotence is a second line, not the first. A `$new` of `[]` deletes every row for the user; `NOT IN ()` is a syntax error, so the empty case is an unconditional `DELETE … WHERE user_id = ?` with no second clause. **`INSERT IGNORE` downgrades foreign-key violations to warnings**, so a `group_id` naming no group would be silently dropped rather than refused. That is unreachable through the library — every membership write is downstream of `addGroupMember`/`removeGroupMember`, which load the group by id and refuse with `GROUP_NOT_FOUND` or `PERMISSION_DENIED` before any write — but it is worth knowing that the constraint is not the thing refusing it, the operation is. A caller writing the junction directly gets no error and no row. |
+| `GroupStorage.removeRoleFromAll` | The `users.removeRoleFromAll` statement with `user_groups` in place of `users` — **including the bound LIKE-escape argument, and the same escape character**. Group role lists hold role names, which legally contain `_`, so the hazard below applies to this statement identically and for the same reason. |
 | `GroupStorage.list` / `listByIds` | `ORDER BY name ASC`. `listByIds` is `WHERE id IN (…)` with one placeholder per id, in the same name order; an empty input returns `[]` without a query. |
 | `GroupStorage.delete` | `DELETE FROM user_groups WHERE id = ?`. `fk_members_group` removes any surviving membership rows, which after `deleteGroup`'s explicit cascade is none — the constraint is the backstop for a row written outside this library, not the mechanism. |
-| `removeRoleFromAll` | One statement, one round trip — see [the escaping hazard](#json_search-is-a-like-match) below for why the fourth argument is not optional. `'one'` is sufficient because a user's role list is deduplicated, so a name appears at most once. Returns the affected-row count. |
-| `countFailuresSince` | `WHERE identifier = ? AND success = 0 AND created_at >= ? AND created_at > COALESCE((SELECT MAX(created_at) FROM login_attempts WHERE identifier = ? AND success = 1), 0)` — strictly more recent than the last success, per the contract's stated semantics. The in-memory double uses the identical strict comparison. |
+| `removeRoleFromAll` | One statement, one round trip, **four** bound values — see [the escaping hazard](#json_search-is-a-like-match) below for why `JSON_SEARCH`'s escape argument is not optional and why it is bound rather than written into the SQL. `'one'` is sufficient because a user's role list is deduplicated, so a name appears at most once. Returns the affected-row count. |
+| `countFailuresSince` | `WHERE identifier = ? AND success = 0 AND created_at >= ? AND created_at > COALESCE((SELECT MAX(created_at) FROM login_attempts WHERE identifier = ? AND success = 1), 0)` — strictly more recent than the last success, per the contract's stated semantics. The in-memory double uses the identical strict comparison. **The strict `>` is a deliberate reading of "since the last success", and it decides the same-second case:** a failure recorded in the same whole second as a success is **not** counted. Timestamps are whole seconds ([JC-10](#language-specific-decisions)), so a failed attempt immediately following a success within one second is indistinguishable from one preceding it, and the two readings differ. `>` was chosen because the alternative counts a failure that may have happened *before* the success against the user, which is a lockout the operator cannot explain. Both bindings must agree, which is why the double's comparison is named here rather than left to whatever the implementation happens to write. |
 | `rotateRefreshToken` atomicity | `UNIQUE KEY uq_refresh_parent (parent_id)`. Two concurrent rotations of one token both attempt a successor with the same `parent_id`; exactly one insert survives, and the loser re-reads the presented record, finds it revoked, and takes the reuse path. This is the doc's "unique constraint on `parent_id`" option, made concrete. |
-| `revokeChain` | Inside one transaction: a recursive CTE collecting the transitive closure over `parent_id`/`replaced_by_id` in both directions, then one `UPDATE … SET revoked_at = ? WHERE id IN (…) AND revoked_at IS NULL`. Returns the number of rows **this call** actually revoked; already-revoked members count as chain membership but not toward the return value. |
+| `revokeChain` | **Two statements inside one transaction**, not one. First a recursive-CTE `SELECT` collecting the transitive closure over `parent_id`/`replaced_by_id` in both directions, read into PHP; then `UPDATE … SET revoked_at = ? WHERE id IN (…) AND revoked_at IS NULL` with one bound placeholder per collected id. It is two statements because `WITH RECURSIVE … UPDATE` — a CTE feeding an `UPDATE` in a single statement — is **MariaDB 10.6+** and would raise the engine floor for this one cascade; MySQL 8.0 supports it but the floor has to hold for both. The transaction is what makes the pair atomic, and it is required for that reason rather than for the read. Returns the number of rows **this call** actually revoked; already-revoked members count as chain membership but not toward the return value, which is why the `revoked_at IS NULL` predicate is on the `UPDATE` and not on the `SELECT`. |
 | `renameInRoles` / `removeFromRoles` | Inside one transaction: `SELECT name, permissions FROM roles WHERE JSON_CONTAINS(permissions, JSON_QUOTE(?)) FOR UPDATE`, rewrite each list in PHP preserving order, write back. The row locks are what make a partial cascade unreachable, which is why the doc made these storage operations instead of an operation-layer loop. |
 | `findByHash` (recovery codes) | `SELECT … WHERE user_id = ? AND code_hash = ?` with **no** `used_at` predicate. The unused-only variant is gone from the contract: an unused-only lookup returns null for both "never issued" and "already spent" and collapses the distinction `RECOVERY_CODE_INVALID` and `RECOVERY_CODE_ALREADY_USED` exist to draw. **Test-author note:** `uq_recovery_user_hash` is a real uniqueness constraint, so a scripted random source that emits the same octets twice inside one `generate()` produces two identical code hashes and the second insert fails. Script distinct octets per code, or the failure looks like a storage bug rather than a fixture bug. |
 | Errors | `CTGDBError` is not translated. There is no error type in the doc's 53-type table for a storage failure, and adding one is forbidden, so it propagates unchanged and reaches the endpoint layer as a non-`CTGUserbaseError` throwable → 500 `"Internal error"`. |
@@ -2522,18 +2761,38 @@ The statement is therefore:
 
 ```sql
 UPDATE users
-   SET roles      = JSON_REMOVE(roles, JSON_UNQUOTE(JSON_SEARCH(roles, 'one', ?, '\\'))),
+   SET roles      = JSON_REMOVE(roles, JSON_UNQUOTE(JSON_SEARCH(roles, 'one', ?, ?))),
        updated_at = ?
  WHERE JSON_CONTAINS(roles, JSON_QUOTE(?))
 ```
 
-- The **third** bound value is the role name with `\`, `%`, and `_` each
-  prefixed by a backslash, and the fourth argument `'\\'` declares that
-  backslash as the escape character.
-- The **fifth** bound value is the role name **unescaped** —
-  `JSON_CONTAINS` is an exact-equality test and takes the literal.
-- Escaping order matters: escape `\` first, then `%` and `_`, or the
-  backslashes introduced by the second pass get escaped by the first.
+Four bound values, in this order:
+
+| # | Value | Consumed by |
+|---|-------|-------------|
+| 1 | the role name **escaped** — every `&#124;`, `%`, and `_` prefixed with `&#124;` | `JSON_SEARCH`'s pattern |
+| 2 | the one-character string `&#124;` (a pipe) | `JSON_SEARCH`'s escape-character argument |
+| 3 | `updated_at` | the `SET` |
+| 4 | the role name **unescaped** | `JSON_CONTAINS`, an exact-equality test that takes the literal |
+
+- **The escape character is a pipe, `|`, not a backslash, and it is
+  bound rather than written into the SQL.** Both halves of that matter. A `'\\'`
+  literal in the statement text means different things under different
+  `sql_mode` settings — `NO_BACKSLASH_ESCAPES` changes how the server
+  reads backslashes in string literals — and it is additionally
+  double-escaped by the time it has been through a PHP string, a SQL
+  literal, and LIKE, which is three layers to get right in a value one
+  character long. A bound parameter is delivered to the server verbatim
+  whatever `sql_mode` is set, and a pipe has no meaning in any of the three
+  layers, so there is nothing to escape and nothing to read twice.
+- A pipe is safe to *use* as the escape character because it cannot
+  appear in a role name (`/^[a-z0-9][a-z0-9_-]{0,63}$/`). It is nonetheless
+  escaped in value 1 alongside `%` and `_`, because `removeRoleFromAll`
+  is a storage method and must not assume its argument passed the
+  operation layer's validation.
+- Escaping order matters: escape the pipe first, then `%` and `_`, or
+  the escape characters introduced by the later passes get escaped by
+  the first.
 
 **Do not "simplify" this by dropping the escape argument.** It looks like
 noise, the common case passes without it, and nothing fails loudly when
@@ -2543,15 +2802,23 @@ it is gone. The conformance case that catches its removal: register roles
 afterwards, and `modifiedIds()` must not contain their id.
 
 `CTGMysqlGroupStorage::removeRoleFromAll` is the **same statement over
-`user_groups`** and carries the same escape argument for the same
-reason: a group's `roles` list holds role names, and a group conferring
-`opsxrole` must survive `deleteRole('ops_role')` untouched. The
-conformance case is the one above with a group in place of the user, and
+`user_groups`**, with the same four bound values in the same order and
+the same pipe escape character. Both statements must use the same escape
+character: a group's `roles` list holds role names, a group conferring
+`opsxrole` must survive `deleteRole('ops_role')` untouched, and two
+statements matching the same values by two different rules is a
+difference nothing would surface. The conformance case is the one above
+with a group in place of the user, and
 `CTGMemoryGroupStorage::modifiedIds()` is what expresses it.
 
-`renameInRoles` and `removeFromRoles` take the same care where they match
-permission strings, which may contain any non-whitespace character and so
-can carry `%` and `_` too.
+**`renameInRoles` and `removeFromRoles` have no such hazard**, and it is
+worth saying so rather than gesturing at "the same care": they never
+build a LIKE pattern. Each selects with `JSON_CONTAINS(permissions,
+JSON_QUOTE(?))` — exact equality, wildcards inert — then rewrites the
+decoded list in PHP with a strict `===` comparison per entry. A
+permission string may carry `%` and `_` freely and neither is ever
+interpreted. The only reason those two need care is transactional, not
+lexical: the `FOR UPDATE` row locks, below.
 
 ## Endpoint Binding
 
@@ -2729,9 +2996,22 @@ Fixed rules across every script:
    Endpoint Layer → Authorization, step 2, and Release Gate 8.
 3. **The actor** is `$request->claims()` — the verified claim array, from
    the token and never from the request. A `user_id` in a body is never
-   read on an authenticated endpoint.
+   read on an authenticated endpoint. The core reads
+   `actor['permissions']`, `actor['scoped_permissions']`,
+   `actor['group_ids']`, and `actor['sub']` from that structure and
+   never parses or verifies a token itself; a trusted process — a
+   migration, a console command — may construct an actor array directly
+   with the three lists it needs, which is the design doc's intended
+   escape hatch and the reason these operations take a claim set rather
+   than a token string.
 4. **ip and user-agent**: `CTGUserbaseHttp::clientIp()`
-   (`$_SERVER['REMOTE_ADDR']`) and `$request->headers('user-agent')`.
+   (`$_SERVER['REMOTE_ADDR']`) and `$request->headers('user-agent')`,
+   read inline at each call site as the `login` script above shows.
+   There is **no `device()` convenience helper**: an earlier draft
+   declared one and no script used it, and a two-key array assembled
+   from two accessors is not worth a method that has to be kept in step
+   with both. The `{ ip, user_agent }` shape the core takes is the
+   design doc's, and it is written out where it is passed.
    `CTGRequest` exposes headers but has no ip accessor, so the ip is read
    from request-global state **at the endpoint layer only**; the core
    still receives it as an opaque value.
@@ -2767,10 +3047,10 @@ Fixed rules across every script:
    come from the single configured value; there is no second setting to
    keep in step.
 
-### Group and scope parameter declarations
+### Group, scope, and permission-rename parameter declarations
 
-The seven new rows and the two amended ones, as parameter declarations.
-Everything else about the scripts is the shape above.
+The seven new rows and the three amended ones, as parameter
+declarations. Everything else about the scripts is the shape above.
 
 | Path | Method | Declarations |
 |------|--------|--------------|
@@ -2783,8 +3063,9 @@ Everything else about the scripts is the shape above.
 | `/admin/group?id=` | DELETE | `requiredQueryParam('id', groupId())` |
 | `/admin/group/member?id=&user_id=` | POST | `requiredQueryParam('id', groupId())`, `requiredQueryParam('user_id', CTGValidator::string())` |
 | `/admin/group/member?id=&user_id=` | DELETE | the same two |
+| `/admin/permission?name=` | PUT | `requiredQueryParam('name', permissionString())`, `requiredBodyParam('new_name', permissionString())` |
 
-Four things about that table are normative and are the places an
+Five things about that table are normative and are the places an
 implementation goes wrong quietly:
 
 1. **`scoped` is `requiredBodyParam`, and its validator is
@@ -2815,6 +3096,19 @@ implementation goes wrong quietly:
    password parameters, whose emptiness the design doc pins to a core
    error type. `id` uses `groupId()`, which accepts the decimal-string
    form every query parameter arrives in and hands the core an `int`.
+5. **`PUT /admin/permission?name=` validates `name` as well as
+   `new_name`, at both layers.** The query parameter carries
+   `permissionString()`, so a malformed `name` is a 400 parameter
+   failure keyed `name`; and `updatePermission`'s **step 1** validates
+   both against the permission string rule before the reserved check and
+   before `findByName`, so the same input reaching the core directly is
+   `INVALID_ARGUMENT` (422) — never `PERMISSION_NOT_FOUND`. The design
+   doc's conformance case is
+   `updatePermission({ name: "bad name", new_name: "stock:write" })` →
+   `INVALID_ARGUMENT` with the registry **never read**, which an
+   implementation that looked up first would fail while still returning
+   a plausible-looking 404. A malformed name is a bad request, not a
+   lookup miss.
 
 Response shapes, per the endpoint table:
 
@@ -3029,9 +3323,11 @@ each.
 Every decision below is a PHP choice the design doc left open. The last
 column is the design-doc section that authorizes it. JC-1 through JC-15
 were ruled and confirmed; JC-16 through JC-18 arise from the two-class
-split and the mail-event constants and are flagged for ruling; JC-19
-through JC-23 arise from the groups and scoped-roles amendment and were
-ruled with it.
+split and the mail-event constants and remain flagged for ruling; JC-19
+through JC-23 arise from the groups and scoped-roles amendment and have
+been ruled. Rows are in numeric order; a number is never reused, so
+JC-7's withdrawal stays visible as a strikethrough rather than being
+reclaimed.
 
 | # | Decision | Rationale | Design-doc authority |
 |---|----------|-----------|----------------------|
@@ -3051,13 +3347,13 @@ ruled with it.
 | **JC-14** | Storage-generated `CHAR(32)` random-hex ids | The `insert` contracts return the id, so generation is storage-private. Unguessable ids also matter for `/me/session?id=`. Release Gate 1's grep-for-randomness rule is satisfied because storage classes are substitutable contracts. | UserStorage / RefreshTokenStorage `insert`; Release Gates 1 |
 | **JC-15** | Contracts keep their design-doc names (`Clock`, `UserStorage`, …) without the `CTG` class prefix | They live in the dedicated `CTG\Userbase\Interfaces` namespace, and a 1:1 name match with the doc's port table is what makes the surface auditable. Every non-interface class does carry the prefix. | Required — Ports table; CTG code style |
 | **JC-16** *(flagged)* | `CTGAdminOperations` binds `CTGAuthOperations` and delegates the attempt-delay policy and the shared email/password validation to it | `bootstrapAdmin` must apply `checkAttempt` and must validate email and password, but the doc defines `checkAttempt` exactly once, under Auth Flows. The alternatives are duplicating the rule in two classes or lifting it into a third — both worse. This is a binding the doc does not name, so it is flagged rather than assumed. | bootstrapAdmin steps 2 and 5 (attempt policy under the fixed identifier `"bootstrap"`; "validate `password` against the password policy"); adminCreateUser step 1; Attempt Delay Policy |
-| **JC-18** *(new — flagged)* | The thirteen mail event names are constants **on the `Mailer` interface**, not on a separate holder class | The names are the contract between the library and whatever the caller binds, so an implementer writing a mailer has them in the one file they are already opening, and `Mailer::EVENTS` is available for an exhaustiveness assertion. The alternative — a `CTGMailEvents` holder in the root namespace — was rejected as a class that exists only to hold thirteen strings the interface could carry. Flagged because the doc names no constant surface either way. | Mail Events (the closed event set) |
-| **JC-17** *(new — flagged)* | One shared configuration map, consumed by both operation constructors, each validating the keys it uses | A value like `password_min_length` must mean one thing across `register` and `adminCreateUser`; two maps would let them drift. Recommended and specified as such, but it is a spec-level structuring choice the doc does not make. | Configuration; Auth Flows → Construction |
+| **JC-17** *(flagged)* | One shared configuration map, consumed by both operation constructors, each validating the keys it uses | A value like `password_min_length` must mean one thing across `register` and `adminCreateUser`; two maps would let them drift. Recommended and specified as such, but it is a spec-level structuring choice the doc does not make. | Configuration; Auth Flows → Construction |
+| **JC-18** *(flagged)* | The thirteen mail event names are constants **on the `Mailer` interface**, not on a separate holder class | The names are the contract between the library and whatever the caller binds, so an implementer writing a mailer has them in the one file they are already opening, and `Mailer::EVENTS` is available for an exhaustiveness assertion. The alternative — a `CTGMailEvents` holder in the root namespace — was rejected as a class that exists only to hold thirteen strings the interface could carry. Flagged because the doc names no constant surface either way. | Mail Events (the closed event set) |
 | **JC-19** | `group_ids` entries and `$groupRecord['id']` are PHP `int` above the storage boundary, cast once in the storage class | The doc types them `int`. `hasPermissionOver` intersects two lists, and PDO returns integer columns as strings under some drivers, so a `"7"` would silently fail to overlap `7`. One guard at the boundary instead of one in every predicate. | Data Shapes → Group record; `hasPermissionOver` |
-| **JC-20** *(new — flagged)* | Every claim-list membership test is `in_array(…, true)`; every claim read is guarded with `is_array()` | `strict_types` governs parameters, not `in_array`'s internal comparison, so a loose test makes `"0"` and `0` interchangeable inside a permission list. The doc says "absence never grants" and "the result is false if the claim is not a list"; this is its mechanical form. | `hasPermission`; `hasPermissionInAnyForm` |
+| **JC-20** | Every claim-list membership test is `in_array(…, true)`; every claim read is guarded with `is_array()` | `strict_types` governs parameters, not `in_array`'s internal comparison, so a loose test makes `"0"` and `0` interchangeable inside a permission list. The doc says "absence never grants" and "the result is false if the claim is not a list"; this is its mechanical form. | `hasPermission`; `hasPermissionInAnyForm` |
 | **JC-21** | Memberships are a junction table (`user_group_members`), not a JSON column on the user row; the group entity table is `user_groups` | A membership is an edge between two id-keyed entities, so the schema can declare the invariant instead of the application maintaining it: two `ON DELETE CASCADE` foreign keys, a composite primary key that makes membership idempotent by construction, an indexed `EXISTS` for the membership filter, and `DELETE … WHERE group_id = ?` for the cascade — whose affected-row count is already the answer. The engine floor stays MySQL 8.0+ / MariaDB 10.5+ because no `JSON_TABLE` is needed. The `user_groups` name also sidesteps `GROUPS` being reserved in MySQL 8.0, so no statement needs backticks. Full rationale under [Why membership is a junction table](#why-membership-is-a-junction-table). | `UserStorage.removeGroupFromAll` / `listByGroups`; SQL schema is the implementation's concern |
-| **JC-23** | `group_ids` is assembled by a second query ordered **ascending by group id**, not in enrolment order | The junction has no position column, and `JSON_ARRAYAGG`/`GROUP_CONCAT` do not guarantee element order in MySQL 8.0. Ascending by id is deterministic, identical on every read, and matches every membership order the design doc's conformance cases state. It is a visible difference from the doc's `addGroupMember` step 6, which says "append it": a user in group `5` who is added to group `1` reads back `[1, 5]`, not `[5, 1]`. No conformance case pins enrolment order, and `effectiveRoles`'s output order — which *is* pinned — stays deterministic either way. `CTGMemoryUserStorage` sorts identically so the two bindings agree. | `addGroupMember` step 6; `effectiveRoles` (group order determines role order) |
-| **JC-22** *(new — flagged)* | `strictBool()` is a bespoke validator, not `CTGValidator::bool()` | api-server's `bool()` preps `"true"`/`"false"` into booleans. The doc requires `scoped: "true"` to be a 400 keyed `scoped` with no coercion, and lists `null`, `0`, `1`, and `"false"` as failures too. | Validation Rules → Role Scope Flag; Endpoint conformance cases |
+| **JC-22** | `strictBool()` is a bespoke validator, not `CTGValidator::bool()` | api-server's `bool()` preps `"true"`/`"false"` into booleans. The doc requires `scoped: "true"` to be a 400 keyed `scoped` with no coercion, and lists `null`, `0`, `1`, and `"false"` as failures too. | Validation Rules → Role Scope Flag; Endpoint conformance cases |
+| **JC-23** | `group_ids`'s ascending-by-id order is **not** a spec decision — the design doc mandates it. The only latitude taken is *how*: `ORDER BY group_id ASC` on the assembly query rather than a `position` column on the junction | The doc's set rule states membership is a set rendered "ascending by id, duplicates removed", and pins the case `resolveGrants(["reader"], [5, 1])` → `[1, 5]`. So enrolment order is not a thing this binding gives up; it is a thing the doc does not have. What is genuinely open is where the ordering comes from, and a `position` column is refused: it would store an order nothing reads, need maintaining on every membership write, and make two rows disagree with the canonical form `resolveGrants` produces anyway. `ORDER BY group_id ASC` produces the canonical order at the source, so no layer above storage ever sees another one. `CTGMemoryUserStorage` sorts identically, so the two bindings cannot disagree. | `resolveGrants` → The set rule; `effectiveRoles` (group order determines role order) |
 
 ---
 
@@ -3157,7 +3453,11 @@ this amendment and are the ones a PHP implementation can fail quietly:
   `CTGPermissionService::hasPermissionInAnyForm`,
   `hasPermissionOver`, `mayGrant`'s scoped branch, or one of the two
   filtered listings in `CTGAdminOperations`. A hit anywhere else is the
-  gate failing.
+  gate failing. In particular **no method of `CTGAuthOperations` reads
+  `scoped_permissions` at all** — every self-service check is targetless
+  and the file should contain zero occurrences of the string. That is
+  the sharpest form of the audit available here, because it is a
+  whole-file assertion rather than a per-call-site one.
 - **Gate 10 — every write that moves authority is downstream of a
   check.** Grep for writes to `users.roles`, `users.group_ids`,
   `roles.permissions`, `roles.scoped`, `user_groups.roles`, and
@@ -3230,8 +3530,10 @@ dependencies.
    format, scope allowlist, role name rule, the group name rule (the
    same rule), the required strict-boolean role scope flag, permission
    string rule, the two-sided status rule.
-4. Hashing and encoding helpers — SHA-256 hex, `hash_equals`, base32,
-   `bin2hex`, recovery-code `normalize`.
+4. Hashing and encoding helpers — SHA-256 hex, `hash_equals`,
+   `bin2hex`, recovery-code `normalize`; and `Util\CTGBase32Codec`,
+   built here rather than at step 12 because step 6 is bound against it.
+   Validate it against the RFC 4648 §10 vectors before going further.
 5. `CTGJwtService` — eager key and algorithm validation, `issue`,
    `verify` with the ten ordered checks, `activeKeyId`; php-jwt wired
    with a single-element allowlist.
@@ -3262,7 +3564,8 @@ dependencies.
     listings `adminListUsers` / `listGroups`, `adminGetUser` /
     `getGroup`, and `bootstrapAdmin`.
 12. `CTG\Userbase\Util` — `CTGSystemClock`, `CTGSystemRandom`,
-    `CTGPasswordHasher`, `CTGSodiumSecretCipher`.
+    `CTGPasswordHasher`, `CTGSodiumSecretCipher`. `CTGBase32Codec` was
+    already built at step 4.
 13. `schema/mysql.sql` and the nine `CTGMysql*Storage` classes.
     `CTGMysqlGroupStorage` and the three new `UserStorage` /
     `GroupStorage` methods carry the whole of this amendment's SQL risk:
