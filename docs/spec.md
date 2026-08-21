@@ -11,8 +11,8 @@ doc left to the language spec, the decision is recorded in
 design-doc section that authorizes it.
 
 This spec adds **no behavior** beyond the design doc. It fixes: the PHP
-type surface, the engine bindings, the MySQL schema, the api-server
-endpoint binding, and the package layout.
+type surface, the engine bindings, the MySQL schema, the endpoint binding
+against **`ctg-php-api-server` 1.1.0**, and the package layout.
 
 ---
 
@@ -23,14 +23,11 @@ class. All files declare `strict_types=1`.
 
 **Static factories.** Every class that carries instance state exposes a
 static `init` factory returning `static`, and each one is shown in the
-block that declares it. Three deliberate exemptions:
+block that declares it. Two deliberate exemptions:
 
 - `CTGUserbaseCookie` and `CTGUserbaseValidators` are **all-static**
   — they hold no state, are never instantiated, and therefore declare no
   constructor and no `init`.
-- `CTGUserbaseEndpoint` declares no `init` of its own; it **inherits**
-  `CTGEndpoint::init(array $config): static`, which already returns
-  `new static($config)` and so constructs the subclass.
 - The `CTG\Userbase\Testing` doubles each expose
   `init(array $config = []): static` alongside a no-argument
   constructor, so a case can write either `new CTGFixedClock()` or
@@ -886,9 +883,6 @@ class CTGUserbaseCookie
     // :: VOID -> STRING
     // Same construction, empty value, Max-Age=0
     public static function clearRefreshCookie(): string;
-
-    // :: ?STRING -> STRING|NULL
-    public static function readRefreshCookie(?string $cookieHeaderValue): ?string;
 }
 
 class CTGUserbaseHTTP
@@ -922,15 +916,16 @@ class CTGUserbaseHTTP
     // Builds the onAuth verifier for one required scope
     public function verifier(string $requiredScope): callable;
 
-    // :: MIXED, INT, ARRAY<STRING,STRING> -> ctgResponse
+    // :: MIXED, INT, ARRAY<STRING,STRING|[STRING]> -> ctgResponse
     public function success(mixed $result, int $status = 200, array $headers = []): CTGResponse;
 
-    // :: ARRAY<STRING,STRING> -> ctgResponse
+    // :: ARRAY<STRING,STRING|[STRING]> -> ctgResponse
     public function noContent(array $headers = []): CTGResponse;
 
-    // :: ctgUserbaseError, ARRAY<STRING,STRING> -> VOID
-    // WARNING: terminates the request — see Failure Emission
-    public function failure(CTGUserbaseError $e, array $headers = []): never;
+    // :: ctgUserbaseError, ARRAY<STRING,STRING|[STRING]> -> ctgResponse
+    // Pure builder over toHTTPError — the handler RETURNS this, it is
+    // never emitted here; see Failure Emission
+    public function failure(CTGUserbaseError $e, array $headers = []): CTGResponse;
 
     // :: VOID -> STRING|NULL
     public static function clientIp(): ?string;
@@ -938,14 +933,15 @@ class CTGUserbaseHTTP
     public static function init(array $config): static;
 }
 
-// Inherits CTGEndpoint::init(array): static — which returns
-// new static($config) and therefore constructs this subclass
 class CTGUserbaseEndpoint extends CTGEndpoint
 {
-    // :: VOID -> STRING
-    // Overridden so any non-empty body whose media type is not
-    // application/json is rejected 400 before any parameter is read
-    protected function _getContentType(): string;
+    // Static Factory Method :: ARRAY -> ctgUserbaseEndpoint
+    // Forces acceptedContentTypes to ['application/json'] over whatever
+    // the caller passed, then defers to CTGEndpoint::init — which does
+    // new static($config) and therefore constructs this subclass
+    // NOTE: the one place the JSON-only posture is written; a
+    //       CTGUserbaseEndpoint that accepts a form body is unconstructable
+    public static function init(array $config): static;
 }
 
 // All-static; never instantiated, so no constructor and no init
@@ -1162,8 +1158,16 @@ HOTP/TOTP algorithm"; Adaptation Notes).
 | `ext-sodium` | bundled | `SecretCipher` AEAD | Adaptation Notes → Storage (the cipher is a contract) |
 | `ext-json`, `ext-mbstring`, `ext-pdo` | bundled | envelopes, code-point counting, storage | — |
 | `ctg/php-db` | `^2.0` (path/lib) | `CTGDB` storage implementations | binding decision, this spec |
-| `ctg/php-api-server` | `^1.0` (path/lib) | endpoint layer | binding decision, this spec |
+| `ctg/php-api-server` | `^1.1` (path/lib) | endpoint layer | binding decision, this spec |
 | `ctg/php-test` | `^2.2` dev | conformance + staging suites | CTG standard |
+
+`ctg/php-api-server` is pinned at `^1.1` rather than `^1.0` because
+1.1.0 delivered the four additions this spec previously worked around —
+`CTGRequest::cookies()`, list-valued custom response headers with
+`Set-Cookie` as contract, `CTGResponse::raw()`, and the
+`acceptedContentTypes` endpoint config key — so the endpoint layer now
+binds first-class surface everywhere it once carried a local
+substitute.
 
 **Nothing else.** No PSR interfaces, no UUID package, no mail library, no
 framework, and **no base32 package** — including
@@ -1607,7 +1611,7 @@ it is an `int`. `user_id` on the two membership operations is a
 | `toHTTPError(auth_error, expose?)` | `CTGUserbaseHTTP::toHTTPError(CTGUserbaseError, ?bool): array` |
 | `refreshCookie(token, max_age_seconds)` | `CTGUserbaseCookie::refreshCookie(string, int): string` |
 | `clearRefreshCookie()` | `CTGUserbaseCookie::clearRefreshCookie(): string` |
-| `readRefreshCookie(cookie_header_value)` | `CTGUserbaseCookie::readRefreshCookie(?string): ?string` |
+| `readRefreshCookie(cookie_header_value)` | `CTGRequest::cookies(CTGUserbaseCookie::NAME): ?string` — api-server 1.1, see [Cookie handling](#cookie-handling) |
 | Endpoint definitions | one script per row — [Endpoint File Layout](#endpoint-file-layout) |
 
 `updatePermission` is the one administration operation whose **step
@@ -2887,10 +2891,15 @@ lexical: the `FOR UPDATE` row locks, below.
 
 ## Endpoint Binding
 
-Bound to `ctg-php-api-server`. That library satisfies the four
-capabilities the design doc's Adaptation Notes → HTTP surface require:
-content-type rejection, raw cookie header access, `Set-Cookie` emission
-alongside automatic headers, and a bodyless 204.
+Bound to `ctg-php-api-server` **1.1.0**. That library satisfies the four
+capabilities the design doc's Adaptation Notes → HTTP surface require,
+each as first-class surface: content-type rejection
+(`acceptedContentTypes`), cookie reading (`CTGRequest::cookies()`),
+`Set-Cookie` emission alongside the automatic headers (custom response
+headers, `Set-Cookie` named as contract), and a bodyless 204
+(`CTGResponse::noContent()`). `CTGResponse::raw()` covers the fifth
+thing this layer needs and the doc's capability list does not name: a
+failure envelope returned from a handler.
 
 ### Item endpoints
 
@@ -3022,7 +3031,7 @@ CTGUserbaseEndpoint::init(['cors' => $cors, 'max_body_size' => 65536,
                 'user_agent' => $request->headers('user-agent'),
             ]);
         } catch (CTGUserbaseError $e) {
-            $http->failure($e);            // terminates
+            return $http->failure($e);
         }
         if ($result['mfa_required'] === true) {
             return $http->success($result);            // no cookie
@@ -3053,7 +3062,8 @@ Fixed rules across every script:
    the design doc's 401: status 401, body
    `{"success":false,"result":"Authorization token required"}`, identical
    for a missing, malformed, unverifiable, expired, or wrong-scope token
-   (`CTGEndpoint.php:225–245`). Nothing else is needed to satisfy the
+   (`CTGEndpoint.php`, lifecycle step 6 — the auth gate). Nothing else
+   is needed to satisfy the
    401 half of the Authorization contract.
 2. **Permission** is never checked at the endpoint. The operation checks
    it as its own first step and throws `PERMISSION_DENIED`, which maps to
@@ -3084,7 +3094,7 @@ Fixed rules across every script:
    `bodyParam` / `requiredQueryParam` / `queryParam`, which produces
    exactly the doc's parameter-failure envelope: 400 with
    `{ "<name>": "Required" }`, all violations reported together
-   (`CTGEndpoint.php:254–288`).
+   (`CTGEndpoint.php`, lifecycle step 7 — validate).
 6. **Validators** come from `CTGUserbaseValidators`. `password`,
    `new_password`, `current_password`, `token`, `secret`, `code`, and
    `recovery_code` use `opaque()` — a string validator that permits the
@@ -3205,49 +3215,71 @@ the table and never its form.
 
 The doc requires any non-empty body whose content type is not JSON to be
 rejected 400 "before any parameter is read and before any flow runs"
-(Request and Response Shapes). `CTGEndpoint` rejects unknown content
-types that way already, but it *accepts*
-`application/x-www-form-urlencoded` and parses it with `parse_str`
-(`CTGEndpoint.php:183–190`).
+(Request and Response Shapes). `CTGEndpoint`'s default accepted set is
+`['application/json', 'application/x-www-form-urlencoded']` — one media
+type wider than the doc allows.
 
-`CTGUserbaseEndpoint` closes that by overriding the protected extension
-point `_getContentType()`: it returns the header unchanged when the media
-type is `application/json`, and `application/octet-stream` otherwise. The
-base class's own rejection branch then fires — 400, operation-failure
-shape, before parameter reading — which is exactly the specified
-behavior. An empty body is untouched, because `CTGEndpoint` only inspects
-the content type when the raw body is non-empty.
+`CTGUserbaseEndpoint::init()` closes that by forcing
+`'acceptedContentTypes' => ['application/json']` into the config it hands
+`CTGEndpoint::init()`, over whatever the caller passed. That key is
+api-server 1.1's own: lifecycle step 4 normalizes the incoming
+`Content-Type` down to its bare media type, tests membership of the
+configured set, and rejects a non-member with **status 400** and the
+`INVALID_CONTENT_TYPE` envelope
+
+```json
+{ "success": false, "result": { "type": "INVALID_CONTENT_TYPE", "message": "Unsupported content type" } }
+```
+
+which is the doc's operation-failure shape, produced before any parameter
+is read and before the handler runs — exactly the specified behavior. An
+empty body is untouched, because the gate only runs when the raw body is
+non-empty. No new error type is involved and none is needed: the doc
+pins the status and the failure *shape* for this rejection, not a type
+name.
+
+Forcing rather than defaulting is deliberate, and it is the one place the
+JSON-only posture is written: no endpoint script repeats it and none can
+widen it by accident. `acceptedContentTypes` **restricts** api-server's
+parser table and never widens it, so this narrows a set rather than
+adding to one — a media type must appear in both the endpoint's list and
+the library's parser table to be parsed at all.
 
 This is the whole CSRF defense; no synchronizer token and no server-side
 per-request state exists anywhere in this library.
 
-> **Dependency note.** The override is the sanctioned **interim**. A
-> first-class `acceptedContentTypes` option on `CTGEndpoint` is filed as
-> item 4 of `php/ctg-php-api-server/TODO-08-19-26.md`; when it ships,
-> `CTGUserbaseEndpoint` loses its only method and the endpoint config
-> gains `'accepted_content_types' => ['application/json']`.
-
 ### Cookie handling
 
 - **Writing**: `['Set-Cookie' => CTGUserbaseCookie::refreshCookie($t, $maxAge)]`
-  in the `CTGResponse` custom-headers map. `Set-Cookie` is not one of
-  api-server's automatic headers, so the map carries it through
-  unmodified (`CTGEndpoint.php:307–309`). One cookie per response is all
-  any endpoint here needs.
-- **Reading**: `CTGUserbaseCookie::readRefreshCookie($request->headers('cookie'))`
-  until `Request.cookies()` ships. That accessor is already specified and
-  scheduled as item 1 of
-  `php/ctg-php-api-server/TODO-08-19-26.md`; when it lands,
-  `readRefreshCookie` keeps its contract and the call site becomes
-  `$request->cookies(CTGUserbaseCookie::NAME)`.
+  in the `CTGResponse` custom-headers map, on `json`, `noContent`, and
+  `raw` alike. Under api-server 1.1 `Set-Cookie` is **contract**: never
+  stripped, never reordered, never merged into a comma-joined line, and
+  emitted after the automatic headers. A `STRING` value emits one header
+  line; an `ARRAY<STRING>` emits one line per element in list order. One
+  cookie per response is all any endpoint here needs, so every call site
+  passes the string form; the list form is available unchanged if that
+  ever stops being true. Header values are validated when the
+  `CTGResponse` is **constructed** — anything that is neither a `STRING`
+  nor a list of `STRING` throws `\RuntimeException` naming the offending
+  header — so a malformed header map fails before a byte is emitted
+  rather than part-way through a response.
+- **Reading**: `$request->cookies(CTGUserbaseCookie::NAME)`. This library
+  parses no cookie header of its own; `CTGUserbaseCookie` has no reader.
+  api-server 1.1's accessor parses `headers('cookie')` once per request
+  and memoizes the map, and its rules are the design doc's
+  `readRefreshCookie` rules verbatim: split on `;`, trim each pair, split
+  each pair at its **first** `=`, drop a pair carrying no `=`, first
+  occurrence wins. Two of those rules are load-bearing here: cookie
+  **names are case-sensitive**, so only a cookie named exactly
+  `refresh_token` is read; and **values are opaque** — no `urldecode`, no
+  unescaping, no quote stripping — so the refresh token round-trips
+  byte-exact and `refresh_token=a=b` reads back as `a=b`. A missing
+  cookie, a missing `Cookie` header, and an empty one all yield `null`,
+  which is what drives the two no-cookie behaviors below.
 - **Header value** produced by `refreshCookie`:
   `refresh_token=<token>; Max-Age=<n>; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict`.
   `clearRefreshCookie` emits the identical construction with an empty
   value and `Max-Age=0`.
-- **Parsing** by `readRefreshCookie`: split on `;`, trim each pair, split
-  each pair at its **first** `=`, return the value whose name is exactly
-  `refresh_token`, else `null`. `null` or `''` input returns `null`.
-  `refresh_token=a=b` returns `a=b`.
 - Per-endpoint cookie behavior is the doc's table verbatim: login (`mfa_required:false`)
   sets; login (`true`) sets nothing; `/auth/mfa/verify` sets;
   `/auth/refresh` reads then sets, and **clears** on
@@ -3260,7 +3292,7 @@ per-request state exists anywhere in this library.
       $headers = $e->type === 'REFRESH_TOKEN_REUSED'
           ? ['Set-Cookie' => CTGUserbaseCookie::clearRefreshCookie()]
           : [];
-      $http->failure($e, $headers);
+      return $http->failure($e, $headers);
   }
   ```
 
@@ -3277,53 +3309,78 @@ per-request state exists anywhere in this library.
 ### Failure emission
 
 Success responses use `CTGResponse::json()` / `noContent()`. Failure
-responses **cannot** use either: `CTGResponse::json` hard-codes
-`success: true`, and the only `success: false` emitter in api-server is
-`CTGEndpoint::_sendError`, which is `private` and always renders
-`CTGServerError::toResult()` — an `array`, so it can neither carry the
-plain-string authorization envelope nor the design doc's own type names
-(`CTGServerError::TYPES` has no `PERMISSION_DENIED`, and `toResult()`'s
-`array` return type cannot be widened by a subclass).
+responses use **`CTGResponse::raw()`**. Neither of the other two fits:
+`CTGResponse::json` hard-codes `success: true`, and the lifecycle's own
+failure path renders a thrown `CTGServerError` through
+`toResult()` — an `array`, so it can carry neither the plain-string
+authorization envelope nor the design doc's own type names
+(`CTGServerError::TYPES` has no `PERMISSION_DENIED`). `raw` emits the
+caller's bytes verbatim at the caller's status, without the success
+envelope, and defaults no `Content-Type`.
 
-`CTGUserbaseHTTP::failure()` therefore emits the failure response
-directly and terminates:
+`CTGUserbaseHTTP::failure()` is therefore a **pure builder** that returns
+a `CTGResponse`. It emits nothing, writes nothing, and terminates
+nothing:
 
 ```php
-public function failure(CTGUserbaseError $e, array $headers = []): never
+public function failure(CTGUserbaseError $e, array $headers = []): CTGResponse
 {
     ['status' => $status, 'envelope' => $envelope] = $this->toHTTPError($e);
-    http_response_code($status);
-    header('Content-Type: application/json; charset=utf-8');
+    $map = ['Content-Type' => 'application/json; charset=utf-8'];
     foreach ($headers as $name => $value) {
         // The envelope is always JSON, so the library's own Content-Type
         // wins; a caller-supplied one is skipped rather than emitted as
         // a second, conflicting header line.
         if (strcasecmp($name, 'Content-Type') === 0) { continue; }
-        header("{$name}: {$value}");
+        $map[$name] = $value;
     }
-    echo json_encode(['success' => false, 'result' => $envelope]);
-    exit;
+    return CTGResponse::raw(
+        $status,
+        json_encode(['success' => false, 'result' => $envelope]),
+        $map
+    );
 }
 ```
+
+The handler **returns** what it builds and never throws:
+
+```php
+} catch (CTGUserbaseError $e) {
+    return $http->failure($e);
+}
+```
+
+Returning rather than throwing is what makes the failure carry headers.
+The lifecycle builds a thrown `CTGServerError`'s response from the error
+alone, with no `CTGResponse` in hand, so a thrown failure cannot attach a
+`Set-Cookie` — api-server states this and names returning
+`CTGResponse::raw()` as the answer (*Step 8 — Handler*). Returning also
+keeps the failure on the lifecycle's own emission path, so the CORS
+headers already sent in step 1, the response's own headers, and its body
+all go out through one mechanism in one order, exactly as they do for a
+success.
+
+**Both envelope shapes are JSON and both carry
+`Content-Type: application/json; charset=utf-8`.** The design doc's
+authorization failure is a plain string *in the `result` field* —
+`{"success":false,"result":"Authorization token required"}` — and not a
+`text/plain` body: "Every response body is JSON and uses one envelope"
+(Request and Response Shapes). Because `raw` defaults no content type,
+that one header is supplied explicitly, at this single call site.
 
 The only headers callers actually pass here are `Set-Cookie` directives —
 the clearing directive on a reuse-detected `/auth/refresh`, and on
 `/me/email/revert`.
 
-This is correct at that point in the lifecycle: `CTGEndpoint::run` has
-already emitted the CORS headers (step 1) and has not yet emitted a
-status or body, so the response is complete and well-formed. It is one
-call site, and it is the **only** place the library writes output
-outside a `CTGResponse`.
-
 `toHTTPError` itself is pure and is what the conformance cases assert
-against; `failure()` is the thin impure emitter around it.
+against. `failure()` is now pure as well, which leaves **no place in this
+library that writes output outside a `CTGResponse`** and no `exit`
+anywhere in it.
 
-> **Dependency note.** A
-> `CTGResponse::failure(mixed $result, int $status, array $headers = [])`
-> factory would let `failure()` return a `CTGResponse` like everything
-> else and drop the `exit`. Filed as item 3 of
-> `php/ctg-php-api-server/TODO-08-19-26.md`.
+`failure()` keeps its name rather than becoming `failureResponse()`: it
+now returns what its siblings `success()` and `noContent()` return, so
+the trio stays symmetric, and no implementation exists against the old
+`never` signature, so a rename would protect no call site.
 
 ### Error-to-HTTP mapping
 
@@ -3391,8 +3448,8 @@ were ruled and confirmed; JC-16 through JC-18 arise from the two-class
 split and the mail-event constants and remain flagged for ruling; JC-19
 through JC-23 arise from the groups and scoped-roles amendment and have
 been ruled. Rows are in numeric order; a number is never reused, so
-JC-7's withdrawal stays visible as a strikethrough rather than being
-reclaimed.
+JC-7's withdrawal and JC-12's and JC-13's removal stay visible as
+strikethroughs rather than being reclaimed.
 
 | # | Decision | Rationale | Design-doc authority |
 |---|----------|-----------|----------------------|
@@ -3407,8 +3464,8 @@ reclaimed.
 | **JC-9** | `status` is `VARCHAR`, not `ENUM`; no foreign keys | An unrecognized stored status must be readable and must not be rewritten; a mid-cascade `adminDeleteUser` failure must leave a stripped-but-present account. Both states are unrepresentable under `ENUM` / `ON DELETE` constraints. | Status Values; Administration — Users (cascade-before-delete case) |
 | **JC-10** | Timestamps are `int` everywhere — never `DateTimeImmutable` | "A `timestamp` is an integer count of seconds since the Unix epoch." | Data Shapes |
 | **JC-11** | `JWT::$leeway` is set wide and restored, and time checks are re-done here | php-jwt validates `exp`/`iat` inside `decode`, ahead of the issuer and audience checks the doc orders before them; the engine offers no switch. | Adaptation Notes → JWT engine |
-| **JC-12** | The failure envelope is emitted directly rather than through `CTGResponse` | api-server has no `success:false` factory reachable from a handler, and `CTGServerError::toResult(): array` cannot carry the plain-string authorization envelope. Interim; api-server TODO item 3. | Endpoint Layer → Request and Response Shapes |
-| **JC-13** | `CTGUserbaseEndpoint::_getContentType()` override enforces JSON-only | api-server accepts `application/x-www-form-urlencoded`; the doc rejects it. Interim; api-server TODO item 4. | Request and Response Shapes |
+| **JC-12** | ~~The failure envelope is emitted directly rather than through `CTGResponse`~~ — **removed; no longer a spec decision** | `ctg-php-api-server` 1.1.0 added `CTGResponse::raw()`, which renders any body at any status without the success envelope. `CTGUserbaseHTTP::failure()` is a pure builder returning a `raw` response that the handler returns, so nothing is emitted directly and there is no decision left to record. See [Failure emission](#failure-emission). | Endpoint Layer → Request and Response Shapes |
+| **JC-13** | ~~`CTGUserbaseEndpoint::_getContentType()` override enforces JSON-only~~ — **removed; no longer a spec decision** | `ctg-php-api-server` 1.1.0 added the `acceptedContentTypes` config key. `CTGUserbaseEndpoint::init()` forces `['application/json']` and the base class's own gate does the rejecting, so the override is gone. See [JSON-only bodies](#json-only-bodies). | Request and Response Shapes |
 | **JC-14** | Storage-generated `CHAR(32)` random-hex ids | The `insert` contracts return the id, so generation is storage-private. Unguessable ids also matter for `/me/session?id=`. Release Gate 1's grep-for-randomness rule is satisfied because storage classes are substitutable contracts. | UserStorage / RefreshTokenStorage `insert`; Release Gates 1 |
 | **JC-15** | Contracts keep their design-doc names (`Clock`, `UserStorage`, …) without the `CTG` class prefix | They live in the dedicated `CTG\Userbase\Interfaces` namespace, and a 1:1 name match with the doc's port table is what makes the surface auditable. Every non-interface class does carry the prefix. | Required — Ports table; CTG code style |
 | **JC-16** *(flagged)* | `CTGAdminOps` binds `CTGAuthOps` and delegates the attempt-delay policy and the shared email/password validation to it | `bootstrapAdmin` must apply `checkAttempt` and must validate email and password, but the doc defines `checkAttempt` exactly once, under Auth Flows. The alternatives are duplicating the rule in two classes or lifting it into a third — both worse. This is a binding the doc does not name, so it is flagged rather than assumed. | bootstrapAdmin steps 2 and 5 (attempt policy under the fixed identifier `"bootstrap"`; "validate `password` against the password policy"); adminCreateUser step 1; Attempt Delay Policy |
@@ -3451,14 +3508,16 @@ and reach the endpoint layer as a non-`CTGUserbaseError` throwable → 500
 **RQ-5 — the caller's ip has no api-server accessor.** **Confirmed:**
 `CTGUserbaseHTTP::clientIp()` reads `$_SERVER['REMOTE_ADDR']` at the
 endpoint layer only. The core still receives the ip as an opaque value
-and never reads request-global state, so Core Concept 1 holds. A
-`Request.ip()` accessor remains a natural companion to the pending
-`Request.cookies()` addition.
+and never reads request-global state, so Core Concept 1 holds.
+api-server 1.1.0 added `CTGRequest::cookies()` but no `CTGRequest::ip()`,
+so this one stands as ruled.
 
 **RQ-6 — api-server has no `success:false` response factory.**
-**Confirmed:** direct emission plus `exit`, isolated to
-`CTGUserbaseHTTP::failure()`, with `toHTTPError` kept pure. Filed as
-api-server TODO item 3.
+**Superseded by `ctg-php-api-server` 1.1.0:** `CTGResponse::raw()` emits
+any body at any status without the success envelope, so
+`CTGUserbaseHTTP::failure()` builds a `CTGResponse` the handler returns.
+`toHTTPError` stays pure, `failure()` is pure too, and the direct
+emission and the `exit` this question settled on are both gone.
 
 **RQ-7 — the design doc contradicted itself on `REFRESH_TOKEN_REUSED`.**
 **Resolved in the design doc:** the stale 403 `"Session expired"` line is
@@ -3499,8 +3558,19 @@ identity cipher, counting hasher (with the deliberate space in
 `"hash: dummy"` preserved), parameter-parity hasher, and `CTGFixedGrants`
 for the scoped-authority actors. No
 database, no HTTP server. The endpoint cases are request-shape-in /
-response-shape-out: they call `toHTTPError`, the cookie helpers, and the
-handler closures directly.
+response-shape-out: they call `toHTTPError`, the two cookie builders, and
+the handler closures directly. A failure is now a returned `CTGResponse`
+like a success, so a failure case asserts against that object's status,
+body, and header map — there is no output to buffer, no `exit` to work
+around, and no emitter double to write, because nothing in this library
+writes output. Where a case needs the *emitted* header lines rather than
+the response object — the clearing `Set-Cookie` on a reuse-detected
+`/auth/refresh`, sitting alongside the automatic and CORS headers — it
+drives `CTGUserbaseEndpoint` through a subclass overriding api-server's
+protected `_sendStatus` / `_sendHeader` / `_appendHeader` / `_sendBody`
+seams and asserts against the captured ordered line list. That is the
+technique api-server's own lifecycle tests use, and the only one that can
+represent a repeated header name.
 
 **Staging suite** — `ctg-php-staging` MySQL 8.0 container as the fixture,
 with the real `CTGMySQL*Storage` classes against `schema/mysql.sql`. The
