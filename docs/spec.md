@@ -1318,7 +1318,7 @@ Details payloads, per Error Structure:
 | `MFA_ATTEMPTS_EXCEEDED` | `['failures' => int]` | `recordJtiFailure` step 3 |
 | `ROLE_NOT_FOUND` | `['name' => string]` | the first unknown role in the submitted list |
 | `PERMISSION_NOT_FOUND` | `['name' => string]` | the first unregistered permission in the submitted list |
-| `REFRESH_TOKEN_REUSED` | `['revoked_count' => int]` | `rotateRefreshToken` step 2, from `revokeChain`'s return |
+| `REFRESH_TOKEN_REUSED` | `['revoked_count' => int, 'user_id' => string]` | `rotateRefreshToken` step 2 — `revoked_count` from `revokeChain`'s return, `user_id` from the token record reuse was detected on |
 
 Every other type carries `null`. `RECOVERY_CODE_INVALID` and
 `RECOVERY_CODE_ALREADY_USED` are called out in the design doc as
@@ -1329,32 +1329,63 @@ than only reported. `CTGTokenLifecycle::rotateRefreshToken` step 2 does:
 
 ```php
 $revoked = $this->_refreshTokens->revokeChain($record['id'], $now);
-throw new CTGUserbaseError('REFRESH_TOKEN_REUSED', null, ['revoked_count' => $revoked]);
+throw new CTGUserbaseError('REFRESH_TOKEN_REUSED', null, [
+    'revoked_count' => $revoked,
+    'user_id'       => $record['user_id'],
+]);
 ```
 
-and `CTGAuthOperations::refresh` step 1 catches it, dispatches, and
-re-throws the **same** error object so nothing about the failure changes
-on the way out:
+Both values ride on the error because the reuse path throws **before**
+`refresh` has resolved anything: `rotateRefreshToken` step 1 is the only
+place that holds the token record, and by the time step 2 throws, that
+record is out of scope for every frame above it. `user_id` is what makes
+the owner reachable at all — the design doc requires the notification to
+go "to the owning account", and without the id the catch frame has no
+record to read one from.
+
+`CTGAuthOperations::refresh` step 1 catches it, resolves the owner,
+dispatches, and re-throws the **same** error object so nothing about the
+failure changes on the way out:
 
 ```php
 try {
     $rotation = $this->_tokens->rotateRefreshToken($token, $device);
 } catch (CTGUserbaseError $e) {
     if ($e->type === 'REFRESH_TOKEN_REUSED') {
-        $this->_mail(Mailer::REFRESH_REUSE_DETECTED, $owner['email'], [
-            'at'            => $this->_clock->now(),
-            'revoked_count' => $e->data['revoked_count'],
-        ]);
+        $owner = $this->_users->findById($e->data['user_id']);
+        if ($owner !== null) {
+            $this->_mail(Mailer::REFRESH_REUSE_DETECTED, $owner['email'], [
+                'at'            => $this->_clock->now(),
+                'revoked_count' => $e->data['revoked_count'],
+            ]);
+        }
     }
     throw $e;
 }
 ```
 
+That `findById` is **exactly one** authorized storage read on the reuse
+path — the only one, and it exists solely to turn the id into an address.
+It is countable, and the amended provenance conformance case asserts the
+count: `$users->calls('findById') === 1` after a reuse-detected
+`refresh`, which fails any implementation that re-reads the user, walks
+the chain a second time, or resolves the owner through some other route.
+Nothing else about the failure changes — the chain is already revoked,
+the error object is re-thrown unmodified, and the response is a 401
+byte-identical to the expired and unknown cases.
+
+The `$owner !== null` guard covers the account having been deleted
+between the token's issue and its replay. The dispatch is skipped, the
+throw is not: a notification with nowhere to go must not turn a
+detected theft into a fatal error, and the security behavior that
+matters — chain revocation — already ran inside step 2.
+
 The count means "how many live sessions this detection just ended", not
 "how long the chain is" — already-revoked members are chain members but
 are not recounted. Because `expose_error_details` is false in
-production, `revoked_count` never reaches the client; the account owner
-learns it by mail, which is the only place the design doc puts it.
+production, neither `revoked_count` nor `user_id` reaches the client; the
+account owner learns of the event by mail, which is the only place the
+design doc puts it.
 
 ---
 
