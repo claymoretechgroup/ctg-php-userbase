@@ -2,7 +2,8 @@
 
 Stage 2 artifact. Implements
 `design-docs/userbase-design-doc.md` ("CTG Userbase", as amended
-2026-08-20) — **the sole behavioral authority**. Every behavior in this
+2026-08-21 to add groups and scoped roles) — **the sole behavioral
+authority**. Every behavior in this
 spec traces to a section of that document; sections are cited by name
 rather than by line number, because the document is still being amended. Where this spec makes a decision the design
 doc left to the language spec, the decision is recorded in
@@ -41,9 +42,9 @@ block that declares it. Three deliberate exemptions:
 |-----------|----------|
 | `CTG\Userbase` | `CTGUserbaseError`, and the shared result shapes (documented array shapes, not classes) |
 | `CTG\Userbase\Services` | The five core services plus the two operation classes |
-| `CTG\Userbase\Interfaces` | The thirteen substitutable contracts |
+| `CTG\Userbase\Interfaces` | The fourteen substitutable contracts |
 | `CTG\Userbase\Util` | Default production implementations of the non-storage contracts |
-| `CTG\Userbase\Storage` | The eight MySQL storage classes, over `CTGDB` |
+| `CTG\Userbase\Storage` | The nine MySQL storage classes, over `CTGDB` |
 | `CTG\Userbase\Endpoints` | The HTTP surface, bound to `ctg-php-api-server` |
 | `CTG\Userbase\Testing` | The conformance test doubles (shipped, not dev-only) |
 
@@ -55,7 +56,7 @@ namespace CTG\Userbase;
 class CTGUserbaseError extends \Exception
 {
     /* Constants */
-    public const TYPES = [ /* 51 entries — see Error Types */ ];
+    public const TYPES = [ /* 53 entries — see Error Types */ ];
 
     /* Instance Properties */
     public readonly string $type;
@@ -78,7 +79,7 @@ class CTGUserbaseError extends \Exception
 }
 ```
 
-### `CTG\Userbase\Interfaces` — the thirteen contracts
+### `CTG\Userbase\Interfaces` — the fourteen contracts
 
 ```php
 namespace CTG\Userbase\Interfaces;
@@ -151,6 +152,11 @@ interface UserStorage {
     public function update(string $id, array $fields): void;
     // :: INT, INT -> [ARRAY]
     public function list(int $limit, int $offset): array;
+    // :: [INT], INT, INT -> [ARRAY]
+    // Same records, same order, restricted to those whose group_ids
+    // intersect $groupIds. An empty $groupIds matches NOTHING and
+    // returns [] — never everything.
+    public function listByGroups(array $groupIds, int $limit, int $offset): array;
     // :: STRING -> VOID
     public function delete(string $id): void;
     // :: STRING -> BOOL
@@ -159,6 +165,11 @@ interface UserStorage {
     // Strip a role name from every user holding it, atomically; returns
     // the number of user records changed
     public function removeRoleFromAll(string $roleName): int;
+    // :: INT -> INT
+    // Strip a group id from every member's group_ids, atomically,
+    // preserving the order of the ids that remain; returns the number
+    // of user records changed
+    public function removeGroupFromAll(int $groupId): int;
 }
 
 interface RoleStorage {
@@ -168,10 +179,41 @@ interface RoleStorage {
     public function list(): array;
     // :: ARRAY -> VOID
     public function insert(array $record): void;
-    // :: STRING, [STRING] -> VOID
-    public function update(string $name, array $permissions): void;
+    // :: STRING, [STRING], BOOL -> VOID
+    // NOTE: replaces BOTH the permission list and the scope flag. There
+    //       is no operation that changes one without stating the other
+    //       — a role's authority is the pair.
+    public function update(string $name, array $permissions, bool $scoped): void;
     // :: STRING -> VOID
     public function delete(string $name): void;
+}
+
+interface GroupStorage {
+    // :: INT -> ARRAY|NULL
+    public function findById(int $id): ?array;
+    // :: STRING -> ARRAY|NULL
+    public function findByName(string $name): ?array;
+    // :: VOID -> [ARRAY]
+    // Ordered by name ascending
+    public function list(): array;
+    // :: [INT] -> [ARRAY]
+    // The subset whose ids are in $ids, in name-ascending order; [] for
+    // an empty input
+    public function listByIds(array $ids): array;
+    // :: ARRAY -> INT
+    // Assigns the identifier and returns it — ids are storage-assigned
+    // and never chosen by a caller
+    public function insert(array $record): int;
+    // :: INT, ARRAY<STRING,MIXED> -> VOID
+    // Partial field map: name and/or roles
+    public function update(int $id, array $fields): void;
+    // :: INT -> VOID
+    public function delete(int $id): void;
+    // :: STRING -> INT
+    // Strip a role name from every group conferring it, atomically,
+    // preserving each group's other roles and their order; returns the
+    // number of group records changed
+    public function removeRoleFromAll(string $roleName): int;
 }
 
 interface PermissionStorage {
@@ -284,7 +326,8 @@ namespace CTG\Userbase\Services;
 class CTGJwtService
 {
     /* Constants */
-    public const RESERVED_CLAIMS = ['iss','aud','sub','permissions','scope','iat','exp','jti'];
+    public const RESERVED_CLAIMS = ['iss','aud','sub','permissions','scoped_permissions','group_ids','scope','iat','exp','jti'];
+    public const GRANT_KEYS      = ['permissions','scoped_permissions','group_ids'];
     public const SCOPES = ['full', 'mfa_pending'];
 
     // The value `JWT::$leeway` is set to for the duration of a decode
@@ -300,8 +343,12 @@ class CTGJwtService
     // NOTE: validates eagerly; throws SIGNING_KEY_INVALID / INVALID_ARGUMENT
     public function __construct(array $config);
 
-    // :: STRING, [STRING], STRING, INT, ?ARRAY -> {token:STRING, claims:ARRAY}
-    public function issue(string $subject, array $permissions, string $scope, int $ttlSeconds, ?array $extraClaims = null): array;
+    // :: STRING, grants, STRING, INT, ?ARRAY -> {token:STRING, claims:ARRAY}
+    // NOTE: $grants is a Grants array — all three of GRANT_KEYS must be
+    //       present or INVALID_ARGUMENT is thrown before anything is
+    //       signed. The service does not resolve roles, does not read
+    //       groups, and does not enforce the two lists' disjointness.
+    public function issue(string $subject, array $grants, string $scope, int $ttlSeconds, ?array $extraClaims = null): array;
 
     // :: STRING, ?STRING -> ARRAY
     public function verify(string $token, ?string $requiredScope = null): array;
@@ -337,10 +384,14 @@ class CTGTotpService
 
 class CTGPermissionService
 {
+    // Sixteen entries: four resource families, four verbs each, in this
+    // order. `groups:*` is LAST because it was appended — the order is
+    // pinned by conformance cases and must not be resorted.
     public const ADMIN_PERMISSIONS = [
         'users:read','users:create','users:update','users:delete',
         'roles:read','roles:create','roles:update','roles:delete',
         'permissions:read','permissions:create','permissions:update','permissions:delete',
+        'groups:read','groups:create','groups:update','groups:delete',
     ];
     public const USER_PERMISSIONS = [
         'profile:read','profile:update','password:change',
@@ -348,21 +399,58 @@ class CTGPermissionService
     ];
     public const RESERVED_ROLES = ['admin', 'user'];
 
+    // Both reserved roles are unscoped, fixed in code, and cannot be
+    // made scoped by any route (Reserved Roles).
+    public const RESERVED_ROLE_SCOPED = false;
+
     // CONSTRUCTOR :: ARRAY -> $this
-    // Consumes: roles (RoleStorage), permissions (PermissionStorage)
+    // Consumes: roles (RoleStorage), groups (GroupStorage),
+    //           permissions (PermissionStorage)
+    // NOTE: any of the three absent -> INVALID_ARGUMENT at construction
     public function __construct(array $config);
+
+    // :: [STRING], [INT] -> [STRING]
+    // Direct roles first, then each group's roles in group order;
+    // deduplicated by first occurrence. An id naming no group
+    // contributes nothing and is not an error.
+    public function effectiveRoles(array $roleNames, array $groupIds): array;
 
     // :: [STRING] -> [STRING]
     public function resolvePermissions(array $roleNames): array;
 
+    // :: [STRING], [INT] -> grants
+    // {permissions, scoped_permissions, group_ids} — the two permission
+    // lists disjoint, global subsuming scoped; group_ids echoed as
+    // stored, deduplicated by first occurrence, never filtered
+    public function resolveGrants(array $roleNames, array $groupIds): array;
+
     // :: ARRAY, STRING -> BOOL
+    // Reads claims.permissions and NOTHING else. A permission present
+    // only in claims.scoped_permissions never satisfies it.
     public function hasPermission(array $claims, string $permission): bool;
 
-    // :: ARRAY, [STRING] -> BOOL
-    public function mayGrant(array $actor, array $permissions): bool;
+    // :: ARRAY, STRING -> BOOL
+    // Stage 1 of every target-ful check: either list satisfies it
+    public function hasPermissionInAnyForm(array $claims, string $permission): bool;
+
+    // :: ARRAY, STRING, [INT] -> BOOL
+    // Stage 2: global authority, or scoped authority plus a non-empty
+    // intersection between $targetGroupIds and claims.group_ids
+    public function hasPermissionOver(array $claims, string $permission, array $targetGroupIds): bool;
+
+    // :: ARRAY, [STRING], ?BOOL -> BOOL
+    // $scoped defaults to false — the global form. Global form tests
+    // hasPermission per entry; scoped form tests
+    // hasPermissionInAnyForm per entry. The permissions:create widening
+    // is tested with hasPermission in BOTH forms.
+    public function mayGrant(array $actor, array $permissions, bool $scoped = false): bool;
 
     // :: ARRAY, STRING -> BOOL
     public function mayDelegateRole(array $actor, string $roleName): bool;
+
+    // :: ARRAY, ARRAY -> BOOL
+    // True when mayDelegateRole holds for every name in $group['roles']
+    public function mayDelegateGroup(array $actor, array $group): bool;
 
     // :: STRING -> BOOL
     public function isRegistered(string $permission): bool;
@@ -576,14 +664,37 @@ class CTGAdminOperations
     // :: {actor:ARRAY} -> [roleEntry]                                 [roles:read]
     public function listRoles(array $input): array;
 
-    // :: {actor:ARRAY, name:STRING, permissions:[STRING]} -> roleEntry   [roles:create]
+    // :: {actor:ARRAY, name:STRING, permissions:[STRING], scoped:BOOL} -> roleEntry   [roles:create]
+    // NOTE: `scoped` is REQUIRED and is never coerced or defaulted
     public function createRole(array $input): array;
 
-    // :: {actor:ARRAY, name:STRING, permissions:[STRING]} -> roleEntry   [roles:update]
+    // :: {actor:ARRAY, name:STRING, permissions:[STRING], scoped:BOOL} -> roleEntry   [roles:update]
+    // NOTE: `scoped` is REQUIRED and is never coerced or defaulted
     public function updateRole(array $input): array;
 
     // :: {actor:ARRAY, name:STRING} -> {status:STRING}                [roles:delete]
     public function deleteRole(array $input): array;
+
+    // :: {actor:ARRAY} -> [groupEntry]                                [groups:read]
+    public function listGroups(array $input): array;
+
+    // :: {actor:ARRAY, group_id:INT} -> groupEntry                    [groups:read]
+    public function getGroup(array $input): array;
+
+    // :: {actor:ARRAY, name:STRING, roles?:[STRING]} -> groupEntry    [groups:create]
+    public function createGroup(array $input): array;
+
+    // :: {actor:ARRAY, group_id:INT, name?:STRING, roles?:[STRING]} -> groupEntry   [groups:update]
+    public function updateGroup(array $input): array;
+
+    // :: {actor:ARRAY, group_id:INT} -> {status:STRING}               [groups:delete]
+    public function deleteGroup(array $input): array;
+
+    // :: {actor:ARRAY, group_id:INT, user_id:STRING} -> {status:STRING}   [groups:update]
+    public function addGroupMember(array $input): array;
+
+    // :: {actor:ARRAY, group_id:INT, user_id:STRING} -> {status:STRING}   [groups:update]
+    public function removeGroupMember(array $input): array;
 
     // :: {actor:ARRAY} -> [permissionEntry]                           [permissions:read]
     public function listPermissions(array $input): array;
@@ -596,6 +707,22 @@ class CTGAdminOperations
 
     // :: {actor:ARRAY, name:STRING} -> {status:STRING}                [permissions:delete]
     public function deletePermission(array $input): array;
+
+    /* The two-stage check — see The Two-Stage Check and the
+       Missing-Target Rule. Private, declared once, called from every
+       target-ful operation in this class. */
+
+    // :: ARRAY, STRING -> VOID
+    // Stage 1. Throws PERMISSION_DENIED before any storage is read.
+    private function _requireAnyForm(array $actor, string $permission): void;
+
+    // :: ARRAY, STRING, ?ARRAY, [INT], STRING -> VOID
+    // Stage 2 plus the Missing-Target Rule. $record is the loaded
+    // target or null; $targetGroupIds is its membership ([$group['id']]
+    // when the target is a group). Throws $notFoundType or
+    // PERMISSION_DENIED per the rule when $record is null, and
+    // PERMISSION_DENIED when overlap fails.
+    private function _requireOver(array $actor, string $permission, ?array $record, array $targetGroupIds, string $notFoundType): void;
 
     public static function init(array $config): static;
 }
@@ -686,6 +813,7 @@ namespace CTG\Userbase\Storage;
 
 class CTGMysqlUserStorage           implements Interfaces\UserStorage { public function __construct(array $config); public static function init(array $config): static; /* contract methods */ }
 class CTGMysqlRoleStorage           implements Interfaces\RoleStorage { /* … */ }
+class CTGMysqlGroupStorage          implements Interfaces\GroupStorage { /* … */ }
 class CTGMysqlPermissionStorage     implements Interfaces\PermissionStorage { /* … */ }
 class CTGMysqlRefreshTokenStorage   implements Interfaces\RefreshTokenStorage { /* … */ }
 class CTGMysqlOneTimeTokenStorage   implements Interfaces\OneTimeTokenStorage { /* … */ }
@@ -811,6 +939,26 @@ class CTGUserbaseValidators
     public static function roleNameList(): CTGValidator;
 
     // :: VOID -> ctgValidator
+    // Group names share the role name rule verbatim (Validation Rules
+    // → Group Names). It is a separate method rather than an alias so
+    // that the one sentence the design doc says to change if the rules
+    // ever diverge has exactly one call site here.
+    public static function groupName(): CTGValidator;
+
+    // :: VOID -> ctgValidator
+    // A storage-assigned integer; no format rule beyond being an int.
+    // CTGValidator::int() accepts the decimal-string form a query
+    // parameter always arrives in.
+    public static function groupId(): CTGValidator;
+
+    // :: VOID -> ctgValidator
+    // STRICT boolean: is_bool only. NOT CTGValidator::bool(), which
+    // preps the strings "true"/"false" into booleans — the design doc
+    // requires `scoped: "true"` to be a 400 keyed `scoped`, uncoerced
+    // (Role Scope Flag). Used for `scoped` and nothing else.
+    public static function strictBool(): CTGValidator;
+
+    // :: VOID -> ctgValidator
     public static function permissionString(): CTGValidator;
 
     // :: VOID -> ctgValidator
@@ -822,6 +970,8 @@ class CTGUserbaseValidators
     public static function status(): CTGValidator;
 
     // :: VOID -> ctgValidator
+    // Lenient boolean for `email_verified`, whose strictness the design
+    // doc does not pin. `scoped` must NOT use it — see strictBool().
     public static function flag(): CTGValidator;
 
     // :: VOID -> ctgValidator
@@ -842,7 +992,16 @@ class CTGCountingHasher    implements Interfaces\PasswordHasher { public functio
 class CTGParityHasher      implements Interfaces\PasswordHasher { }
 class CTGIdentityCipher    implements Interfaces\SecretCipher   { }
 class CTGRecordingMailer   implements Interfaces\Mailer         { public function sent(): array; public function throwOnSend(bool $on): static; }
+class CTGFixedGrants { /* claim-set builder — see below; not a contract implementation */ }
 class CTGMemoryUserStorage         implements Interfaces\UserStorage {
+    // NOTE: holds memberships itself and has no referential integrity,
+    //       so it must do by hand what the MySQL binding's foreign keys
+    //       do: delete() drops the user's memberships with the record,
+    //       and every group_ids it returns is sorted ASCENDING BY ID,
+    //       matching CTGMysqlUserStorage's assembly order. It is also
+    //       the only binding in which a membership can name a group
+    //       that does not exist — which is where the design doc's
+    //       unknown-group rule is asserted.
     // :: STRING -> INT
     public function calls(string $method): int;
     // :: VOID -> [STRING]
@@ -850,6 +1009,13 @@ class CTGMemoryUserStorage         implements Interfaces\UserStorage {
     public function modifiedIds(): array;
 }
 class CTGMemoryRoleStorage         implements Interfaces\RoleStorage         { public function calls(string $method): int; }
+class CTGMemoryGroupStorage        implements Interfaces\GroupStorage {
+    // :: STRING -> INT
+    public function calls(string $method): int;
+    // :: VOID -> [INT]
+    // Ids passed to update() or delete(), in call order, duplicates kept
+    public function modifiedIds(): array;
+}
 class CTGMemoryPermissionStorage   implements Interfaces\PermissionStorage   { public function calls(string $method): int; }
 class CTGMemoryRefreshTokenStorage implements Interfaces\RefreshTokenStorage { public function calls(string $method): int; }
 class CTGMemoryOneTimeTokenStorage implements Interfaces\OneTimeTokenStorage { public function calls(string $method): int; }
@@ -860,7 +1026,39 @@ class CTGMemoryUsedJtiStorage      implements Interfaces\UsedJtiStorage      { p
 
 Every double additionally exposes `throwOn(string $method): static`, so
 the design doc's "storage double set to throw on any method" release
-gates (Release Gates 7 and 8; Reserved Roles cases) are expressible.
+gates (Release Gates 7, 8, and 9; Reserved Roles cases) are expressible.
+
+`CTGFixedGrants` is not a contract implementation and holds no storage.
+It builds the **claim arrays** the scoped-authority cases are written
+against, so that a case naming an actor does not have to hand-assemble
+three keys and risk omitting one:
+
+```php
+namespace CTG\Userbase\Testing;
+
+class CTGFixedGrants
+{
+    // :: {permissions?:[STRING], scoped_permissions?:[STRING],
+    //     group_ids?:[INT], sub?:STRING, scope?:STRING} -> ARRAY
+    // Returns a full claim array. Every absent list defaults to [],
+    // never to an absent key — the Three List Claims Are Always
+    // Present rule holds for fixtures too, so a case that means
+    // "absent" must delete the key deliberately.
+    public static function claims(array $parts = []): array;
+
+    // :: {permissions?:[STRING], scoped_permissions?:[STRING],
+    //     group_ids?:[INT]} -> grants
+    // The three-key Grants array, for handing straight to issue()
+    public static function grants(array $parts = []): array;
+}
+```
+
+It exists for the same reason the `calls()` surface does: the design
+doc's scoped cases name actors like "`scoped_ua` holds `users:read` and
+`users:update` only in `scoped_permissions`, with `group_ids: [1]`",
+and an actor assembled by hand in each case is one omitted
+`scoped_permissions` key away from a test that passes for the wrong
+reason.
 
 ### The recording surface
 
@@ -871,19 +1069,25 @@ a case never has to ask which doubles happen to count.
 `CTGMemoryUserStorage` adds `modifiedIds(): array`, the ids passed to
 `update()` or `delete()` in call order.
 
-These exist because three conformance assertions are about **how many
-times** something was touched, not about the value that came back, and
-are otherwise inexpressible:
+These exist because a family of conformance assertions is about **how
+many times** something was touched, not about the value that came back,
+and is otherwise inexpressible:
 
 | Assertion | Expressed as |
 |-----------|--------------|
 | `redeem` resolves a code in a **single** lookup — the whole reason `findUnusedByHash` was dropped | `$recoveryCodes->calls('findByHash') === 1` |
-| `deleteRole` strips the name via **one** atomic operation, not a scan | `$users->calls('removeRoleFromAll') === 1` and `$users->calls('list') === 0` |
+| `deleteRole` strips the name via **one** atomic operation per side, not a scan | `$users->calls('removeRoleFromAll') === 1` and `$groups->calls('removeRoleFromAll') === 1` and `$users->calls('list') === 0` |
+| `deleteGroup` strips the id via **one** atomic operation | `$users->calls('removeGroupFromAll') === 1` |
+| An idempotent membership call writes **nothing** | `$users->calls('update') === 0` after re-adding an existing member |
 | Non-holders are **never written** by a role-deletion cascade | `$users->modifiedIds()` contains no non-holder id |
 
 The same surface covers the design doc's several "assert that `update` is
-never called" cases — the unknown-stored-status and zero-roles families —
-which currently need a bespoke double per case.
+never called" cases — the unknown-stored-status, zero-roles, and
+idempotent-membership families — which currently need a bespoke double
+per case. `CTGMemoryGroupStorage` carries `modifiedIds()` for the same
+reason `CTGMemoryUserStorage` does: the group-side role-deletion cascade
+has to leave non-conferring groups unwritten, and "unwritten" is only
+assertable by recording which ids were touched.
 
 ---
 
@@ -955,20 +1159,20 @@ ctg-php-userbase/
 │   └── spec.md
 ├── src/
 │   ├── CTGUserbaseError.php
-│   ├── Interfaces/      (13 interfaces, one file each)
+│   ├── Interfaces/      (14 interfaces, one file each)
 │   ├── Services/        (CTGJwtService, CTGTotpService,
 │   │                     CTGPermissionService, CTGRecoveryCodeService,
 │   │                     CTGTokenLifecycle, CTGAuthOperations,
 │   │                     CTGAdminOperations)
 │   ├── Util/            (CTGSystemClock, CTGSystemRandom,
 │   │                     CTGPasswordHasher, CTGSodiumSecretCipher)
-│   ├── Storage/         (8 CTGMysql*Storage)
+│   ├── Storage/         (9 CTGMysql*Storage)
 │   ├── Endpoints/       (CTGUserbaseCookie, CTGUserbaseHttp,
 │   │                     CTGUserbaseEndpoint, CTGUserbaseValidators)
-│   └── Testing/         (14 doubles)
+│   └── Testing/         (15 doubles + CTGFixedGrants)
 ├── schema/
 │   └── mysql.sql
-├── endpoints/           (25 endpoint scripts — see Endpoint File Layout)
+├── endpoints/           (28 endpoint scripts — see Endpoint File Layout)
 ├── tests/               (conformance pipelines)
 ├── staging/             (gitignored; MySQL container fixture)
 └── lib/                 (vendored CTG siblings)
@@ -994,6 +1198,7 @@ Type mapping, applied uniformly:
 | `bool` | `bool` | |
 | `int` | `int` | |
 | `[string]` | `array<int,string>` | list, sequential integer keys, order significant |
+| `[int]` | `array<int,int>` | list, sequential integer keys, order significant |
 | `map` | `array<string,mixed>` | |
 | `X or null` | `?X` | key is always **present**, value may be `null` |
 
@@ -1008,7 +1213,8 @@ Shapes, verbatim in key order from Data Shapes:
 ```php
 $userRecord = [
     'id' => string, 'email' => string, 'password_hash' => string,
-    'name' => ?string, 'roles' => array<int,string>, 'status' => string,
+    'name' => ?string, 'roles' => array<int,string>,
+    'group_ids' => array<int,int>, 'status' => string,
     'email_verified_at' => ?int, 'totp_secret_enc' => ?string,
     'totp_enabled' => bool, 'totp_last_step' => ?int,
     'pending_email' => ?string, 'created_at' => int, 'updated_at' => int,
@@ -1021,17 +1227,53 @@ $oneTimeTokenRecord = ['id','user_id','purpose','token_hash','payload','expires_
 $recoveryCodeRecord = ['id','user_id','code_hash','used_at','created_at'];
 $loginAttemptRecord = ['identifier','ip','success','created_at'];
 $usedJtiRecord      = ['jti','purpose','user_id','failure_count','consumed_at','expires_at'];
-$roleRecord         = ['name','permissions','created_at','updated_at'];
+$roleRecord         = ['name','permissions','scoped','created_at','updated_at'];
+$groupRecord        = ['id','name','roles','created_at','updated_at'];
 $permissionRecord   = ['id','name','created_at','updated_at'];
 
-$claims       = ['iss','aud','sub','permissions','scope','iat','exp','jti'];
+$grants       = ['permissions','scoped_permissions','group_ids'];
+$claims       = ['iss','aud','sub','permissions','scoped_permissions','group_ids','scope','iat','exp','jti'];
 $sessionState = ['access_token','access_expires_at','refresh_token','refresh_expires_at'];
 $authenticated= ['user' => $profile, 'state' => $sessionState];
-$profile      = ['id','email','name','roles','totp_enabled','email_verified'];
+$profile      = ['id','email','name','roles','group_ids','totp_enabled','email_verified'];
 $sessionSummary = ['id','ip','user_agent','created_at','last_used_at','current'];
-$roleEntry      = ['name','permissions','reserved'];
+$roleEntry      = ['name','permissions','scoped','reserved'];
+$groupEntry     = ['id','name','roles'];
 $permissionEntry= ['id','name','reserved'];
 ```
+
+`$groupRecord['id']` and `$userRecord['group_ids']`'s entries are PHP
+`int`, not numeric strings, everywhere above the storage boundary. A
+storage class that returns `"7"` is non-conforming: `hasPermissionOver`
+intersects the two lists, and `in_array` under `strict_types` still
+compares loosely unless the third argument is passed — so the
+intersection is specified as `array_intersect` over two `int` lists and
+the storage class is where the cast happens. See
+[JC-19](#language-specific-decisions).
+
+`$userRecord['group_ids']` is **assembled** by the storage class, not
+stored as a column: memberships are rows in a junction table (see
+[Why membership is a junction table](#why-membership-is-a-junction-table)).
+Nothing above the storage boundary knows that — the key is present on
+every user record, ordered ascending by id, and `[]` when the user
+belongs to no group.
+
+#### The three list claims, and `group_ids`, are always present
+
+`permissions`, `scoped_permissions`, and `group_ids` are written into
+every issued token including the MFA challenge, and an empty one is `[]`
+— never an absent key, never `null`. `verify` step 5's presence check
+covers all three. The same rule governs `$userRecord['group_ids']` and
+`$profile['group_ids']`: the key is always there, and `[]` is the whole
+of "belongs to no group". This is the "key always present" rule above,
+applied to the three keys most likely to be dropped by a JSON round trip
+that turns an empty PHP list into an omitted field.
+
+`$grants` is the structure `resolveGrants` produces and `issue` signs.
+It is a plain array like everything else, and `issue` validates only
+that all three keys are present — it does not resolve, does not read
+group storage, and does not enforce the two lists' disjointness, which
+is `resolveGrants`'s job (Jwt → issue).
 
 `Login result` is the one discriminated union
 (Data Shapes → `mfa_required` Is a Discriminant):
@@ -1111,7 +1353,13 @@ option under Ports → binding requirement.
 | `hasher` | `Interfaces\PasswordHasher` | both |
 | `cipher` | `Interfaces\SecretCipher` | `CTGAuthOperations` |
 | `mailer` | `Interfaces\Mailer` | both |
-| `users`, `roles`, `permissions`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `login_attempts`, `used_jtis` | the eight storage contracts | both |
+| `users`, `roles`, `groups`, `permissions`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `login_attempts`, `used_jtis` | the nine storage contracts | both |
+
+The binding key stays `groups` — it names the **port**, which the design
+doc calls `GroupStorage`. The MySQL binding of that port spans two
+tables (`user_groups` and `user_group_members`); that is a fact about
+`CTGMysqlGroupStorage` and `CTGMysqlUserStorage`, not about the map.
+Nine storage contracts, ten tables.
 | `jwt`, `totp`, `permission_service`, `recovery`, `token_lifecycle` | the five core services | both |
 | `auth_operations` | `CTGAuthOperations` | `CTGAdminOperations` only |
 
@@ -1133,7 +1381,7 @@ except where a row says otherwise.
 |-----------|-----|-----------|
 | `Jwt(config)` | `__construct(array $config)` | class named `CTGJwtService` (CTG class-prefix convention) |
 | `init(config)` | `static init(array): static` | |
-| `issue(subject, permissions, scope, ttl_seconds, extra_claims?)` | `issue(string, array, string, int, ?array): array` | returns `['token'=>string,'claims'=>array]` |
+| `issue(subject, grants, scope, ttl_seconds, extra_claims?)` | `issue(string, array, string, int, ?array): array` | `$grants` is the three-key Grants array; returns `['token'=>string,'claims'=>array]` |
 | `verify(token, required_scope)` | `verify(string, ?string): array` | `required_scope` nullable — the doc's step 10 says "if supplied" |
 | `activeKeyId()` | `activeKeyId(): string` | |
 
@@ -1150,11 +1398,16 @@ except where a row says otherwise.
 
 | Design doc | PHP | Adaptation |
 |-----------|-----|-----------|
-| `Permissions(config)` / `init` | `__construct` / `init` | class named `CTGPermissionService` |
+| `Permissions(config)` / `init` | `__construct` / `init` | class named `CTGPermissionService`; binds three storages |
+| `effectiveRoles(role_names, group_ids)` | `effectiveRoles(array, array): array` | |
 | `resolvePermissions(role_names)` | `resolvePermissions(array): array` | |
+| `resolveGrants(role_names, group_ids)` | `resolveGrants(array, array): array` | returns the three-key Grants array |
 | `hasPermission(claims, permission)` | `hasPermission(array, string): bool` | |
-| `mayGrant(actor, permissions)` | `mayGrant(array, array): bool` | |
+| `hasPermissionInAnyForm(claims, permission)` | `hasPermissionInAnyForm(array, string): bool` | |
+| `hasPermissionOver(claims, permission, target_group_ids)` | `hasPermissionOver(array, string, array): bool` | third argument is `array<int,int>` |
+| `mayGrant(actor, permissions, scoped?)` | `mayGrant(array, array, bool = false): bool` | the doc's optional `scoped?` becomes a defaulted parameter, not a nullable one — there is no third state |
 | `mayDelegateRole(actor, role_name)` | `mayDelegateRole(array, string): bool` | |
+| `mayDelegateGroup(actor, group)` | `mayDelegateGroup(array, array): bool` | takes the loaded group **record**, not an id — the doc's signature reads `mayDelegateGroup(actor, group)` and the caller has already loaded it |
 | `isRegistered(permission)` | `isRegistered(string): bool` | |
 | `reservedPermissions(role_name)` | `reservedPermissions(string): ?array` | returns a copy — `array` is a value type in PHP, so this is free |
 
@@ -1208,8 +1461,17 @@ change shape.
 
 ### Administration Flows → `Services\CTGAdminOperations`
 
-All 14 rows map to the method of the identical name, taking one
-`array $input` and returning `array`. No name adaptations.
+All 21 rows map to the method of the identical name, taking one
+`array $input` and returning `array`. No name adaptations — the seven
+group operations are **unprefixed** (`listGroups`, `getGroup`,
+`createGroup`, `updateGroup`, `deleteGroup`, `addGroupMember`,
+`removeGroupMember`), following the role and permission families rather
+than the `admin*`-prefixed user family, exactly as the design doc names
+them.
+
+`group_id` is the input key on all five id-taking group operations, and
+it is an `int`. `user_id` on the two membership operations is a
+`string`, because user ids are strings everywhere in this document.
 
 ### Endpoint Layer
 
@@ -1226,7 +1488,7 @@ All 14 rows map to the method of the identical name, taking one
 ## Error Types
 
 `CTGUserbaseError::TYPES`, verbatim from the design doc's Error Types
-table. Fifty-one entries; the codes are the contract.
+table. Fifty-three entries; the codes are the contract.
 
 ```php
 public const TYPES = [
@@ -1287,11 +1549,23 @@ public const TYPES = [
     'PERMISSION_NOT_FOUND'       => 6005,
     'PERMISSION_RESERVED'        => 6006,
     'PERMISSION_ALREADY_EXISTS'  => 6007,
+    'GROUP_NOT_FOUND'            => 6008,
+    'GROUP_ALREADY_EXISTS'       => 6009,
 ];
 ```
 
-`PASSWORD_BREACHED` and `REFRESH_TOKEN_REVOKED` **must not be added**
-(Error Construction: those two absences are deliberate guards).
+The two group types are **appended**. No existing code is renumbered,
+and none may be: 6000–6007 must still resolve to the types they resolved
+to before groups existed, which a conformance case asserts over the
+whole 6xxx range rather than over the two new entries alone.
+
+There is deliberately **no** `GROUP_NAME_INVALID`. A bad group name is
+`INVALID_ARGUMENT`, because the group name rule *is* the role name rule
+(Validation Rules → Group Names).
+
+`PASSWORD_BREACHED`, `REFRESH_TOKEN_REVOKED`, and `GROUP_NAME_INVALID`
+**must not be added** (Error Construction: those absences are deliberate
+guards, each pinning a decision the design doc argues for explicitly).
 
 Construction rules (Error Structure):
 
@@ -1318,6 +1592,8 @@ Details payloads, per Error Structure:
 | `MFA_ATTEMPTS_EXCEEDED` | `['failures' => int]` | `recordJtiFailure` step 3 |
 | `ROLE_NOT_FOUND` | `['name' => string]` | the first unknown role in the submitted list |
 | `PERMISSION_NOT_FOUND` | `['name' => string]` | the first unregistered permission in the submitted list |
+| `GROUP_NOT_FOUND` | `null` | — carries **no** details; it is raised for an identifier the caller already holds, exactly like `USER_NOT_FOUND`. A group's `roles` list fails with `ROLE_NOT_FOUND`, which carries its own name. |
+| `GROUP_ALREADY_EXISTS` | `null` | — carries **no** details |
 | `REFRESH_TOKEN_REUSED` | `['revoked_count' => int, 'user_id' => string]` | `rotateRefreshToken` step 2 — `revoked_count` from `revokeChain`'s return, `user_id` from the token record reuse was detected on |
 
 Every other type carries `null`. `RECOVERY_CODE_INVALID` and
@@ -1405,11 +1681,28 @@ and leeway" (Adaptation Notes → JWT engine).
 
 `issue`:
 
+0. Every key in `self::GRANT_KEYS` must be present in `$grants` —
+   `array_key_exists`, not `isset`, and not a truthiness test, because
+   `[]` is a legitimate value for all three. A missing key throws
+   `INVALID_ARGUMENT` before anything else happens. Nothing else about
+   `$grants` is validated: disjointness is `resolveGrants`'s
+   responsibility and the signer signs what it is handed.
 1. `$issuedAt = $this->_clock->now()`.
 2. `$jti = bin2hex($this->_random->bytes(16))` — 32 lowercase hex.
-3. Build the payload in the doc's key order, then merge `$extraClaims`.
-   Any reserved claim name in `$extraClaims` throws `INVALID_ARGUMENT`
-   **before** anything is signed.
+3. Build the payload in the doc's key order — `iss`, `aud`, `sub`,
+   `permissions`, `scoped_permissions`, `group_ids`, `scope`, `iat`,
+   `exp`, `jti` — taking the three list claims from `$grants`, then
+   merge `$extraClaims`. Any reserved claim name in `$extraClaims`
+   throws `INVALID_ARGUMENT` **before** anything is signed; the
+   `RESERVED_CLAIMS` constant now carries ten names, so
+   `extra_claims: { scoped_permissions: [...] }` and
+   `extra_claims: { group_ids: [...] }` are rejected on the same branch
+   `permissions` already was.
+   The three list claims are written with `array_values`, so an empty
+   one encodes as `[]` and never as `{}`. A PHP list that has been
+   filtered without re-indexing JSON-encodes as an object, and a claim
+   arriving back as an object would fail every `in_array` against it —
+   silently, and only for the users whose lists happened to be filtered.
 4. `\Firebase\JWT\JWT::encode($payload, $secret, 'HS256', $activeKeyId)`
    — the fourth argument is what puts `kid` in the header.
 5. Return `['token' => …, 'claims' => $payload]`.
@@ -1434,8 +1727,12 @@ and leeway" (Adaptation Notes → JWT engine).
    any other engine throwable → `TOKEN_MALFORMED`.
 5. Convert the returned `stdClass` to a nested array with
    `json_decode(json_encode($decoded), true)` and check the presence of
-   all eight reserved claims → `TOKEN_CLAIM_MISSING`. Presence only; no
-   format re-validation (verify, step 5).
+   all **ten** reserved claims — `permissions`, `scoped_permissions`,
+   and `group_ids` among them — with `array_key_exists`, →
+   `TOKEN_CLAIM_MISSING`. Presence only; no format re-validation
+   (verify, step 5). An empty list **is** present: `[]` passes and only
+   an absent key fails, which is why the check is `array_key_exists`
+   and never `isset` (which is false for `null`) or `!empty`.
 6.–10. Issuer, audience (scalar or list membership), `exp + leeway`,
    `iat - leeway`, and scope, in that order, with the configured
    `leeway_seconds` applied to steps 8 and 9 only.
@@ -1556,12 +1853,383 @@ accepted" pass.
 
 ---
 
+## Groups, Scoped Roles, and the Two-Stage Check
+
+Everything in this section is the design doc's Core Concept 10,
+Targetless and Target-ful Checks, the Missing-Target Rule, and the
+Subset Rule, bound to PHP. It adds no behavior; it fixes where the
+behavior lives so that it is written **once**.
+
+### Resolution
+
+`effectiveRoles` and `resolveGrants` live on `CTGPermissionService` and
+are the only places group storage is read on an authorization path.
+
+```php
+// :: [STRING], [INT] -> [STRING]
+public function effectiveRoles(array $roleNames, array $groupIds): array
+```
+
+1. Append every entry of `$roleNames` in order.
+2. For each id in `$groupIds` in order, `$this->_groups->findById($id)`.
+   `null` contributes nothing — no throw, no write, next id.
+   `findById` takes an `int`, so a caller holding a numeric string has
+   already violated the record shape.
+3. Deduplicate keeping the **first** occurrence, then `array_values`.
+
+Dedup keeping first occurrence is `array_values(array_unique($all))` —
+`array_unique` preserves the first occurrence and the original keys, so
+the `array_values` is not cosmetic.
+
+```php
+// :: [STRING], [INT] -> grants
+public function resolveGrants(array $roleNames, array $groupIds): array
+```
+
+1. `$effective = $this->effectiveRoles($roleNames, $groupIds)`.
+2. Partition `$effective` in place into the unscoped names and the
+   scoped names, preserving `$effective`'s order **within each part**.
+   A reserved role is unscoped (`RESERVED_ROLE_SCOPED`). A name that
+   resolves to nothing goes into neither part and is dropped.
+3. `$permissions = $this->resolvePermissions($unscoped)`.
+4. `$scoped = array_values(array_diff($this->resolvePermissions($scopedNames), $permissions))`
+   — the disjointness rule, subtraction in **one direction only**.
+   `array_diff` preserves keys, so the `array_values` is required or the
+   claim JSON-encodes as an object.
+5. Return
+   `['permissions' => $permissions, 'scoped_permissions' => $scoped,
+     'group_ids' => array_values(array_unique($groupIds))]`.
+
+The stored membership is **echoed, not filtered**: an id naming no group
+stays in `group_ids` exactly as stored. A read path does not repair
+storage, and the same posture already governs unknown role names and
+unrecognized statuses.
+
+*Where the unknown-group rule is reachable.* Under the MySQL binding it
+is not: `fk_members_group` makes a membership naming a nonexistent group
+structurally impossible, so the state cannot be constructed. The rule is
+still normative and still implemented — it is asserted against
+`CTGMemoryGroupStorage`, which has no referential integrity, and the
+staging suite cannot cover it.
+
+Step 2 reads each name's role definition once. The partition and
+`resolvePermissions` therefore both consult role storage; a conforming
+implementation may resolve each name once and reuse the record, and must
+not treat a second read as a behavioral difference.
+
+### The predicates
+
+```php
+public function hasPermission(array $claims, string $permission): bool
+public function hasPermissionInAnyForm(array $claims, string $permission): bool
+public function hasPermissionOver(array $claims, string $permission, array $targetGroupIds): bool
+```
+
+- All three are **pure on the arrays they are handed** and read no
+  storage. Release Gate 7 is asserted by running each with every storage
+  double set to throw.
+- Every list membership test is
+  `in_array($needle, $list, true)` — **strict**. `strict_types=1`
+  governs parameter coercion, not `in_array`'s internal comparison, and
+  a loose `in_array` makes the permission `"0"` match, and makes the
+  integer `0` match a claim list containing any non-numeric string on
+  PHP 7. Strict comparison is not a style choice here.
+- A claim key that is absent, `null`, or not an array yields `false`
+  rather than a warning: each predicate guards with
+  `is_array($claims[$k] ?? null)` before testing. "Absence never grants"
+  is the design doc's phrasing and this is its mechanical form.
+- `hasPermissionOver` clause 2 is
+  `in_array($permission, $claims['scoped_permissions'], true)
+   && array_intersect($targetGroupIds, $claims['group_ids']) !== []`.
+  Both operands of the intersection are `int` lists (see
+  [JC-19](#language-specific-decisions)); `array_intersect` compares as
+  strings, which is exact for integers and is why the storage boundary
+  is where the cast belongs.
+- An empty `$targetGroupIds` can only be satisfied by clause 1, and an
+  empty `claims.group_ids` makes clause 2 unsatisfiable. Neither is a
+  special case in the code — the intersection is empty either way.
+
+```php
+public function mayGrant(array $actor, array $permissions, bool $scoped = false): bool
+public function mayDelegateRole(array $actor, string $roleName): bool
+public function mayDelegateGroup(array $actor, array $group): bool
+```
+
+`mayGrant`'s widening test is `hasPermission($actor, 'permissions:create')`
+in **both** forms — never `hasPermissionInAnyForm`. `permissions:create`
+is targetless, so a scoped-only holder of it gets no widening. This is
+the one place where writing the "more permissive" predicate would be an
+easy and silent escalation, so it is called out here rather than left to
+be inferred from the signature.
+
+`mayDelegateRole` is the only predicate in the family that reads
+storage: it must know both what the role confers **and** whether the
+role is scoped, so it reads the role definition and passes
+`$role['scoped']` as `mayGrant`'s third argument. A reserved role
+resolves to `RESERVED_ROLE_SCOPED` without a storage read. An
+unresolvable name confers `[]` and is delegable by anyone.
+`mayDelegateGroup` reads role storage only through `mayDelegateRole`,
+never the target user, and never writes.
+
+### The two-stage check, written once
+
+Every target-ful operation on `CTGAdminOperations` uses the same two
+private steps. They are declared once and are the only place either
+stage's semantics appear:
+
+```php
+// :: ARRAY, STRING -> VOID
+private function _requireAnyForm(array $actor, string $permission): void
+{
+    if (!$this->_permissions->hasPermissionInAnyForm($actor, $permission)) {
+        throw new CTGUserbaseError('PERMISSION_DENIED');
+    }
+}
+
+// :: ARRAY, STRING, ?ARRAY, [INT], STRING -> VOID
+private function _requireOver(
+    array $actor,
+    string $permission,
+    ?array $record,
+    array $targetGroupIds,
+    string $notFoundType
+): void {
+    if ($record === null) {
+        // The Missing-Target Rule. Stage 1 already established that the
+        // actor holds the permission in SOME form, so the only question
+        // left is whether they hold it globally.
+        throw new CTGUserbaseError(
+            $this->_permissions->hasPermission($actor, $permission)
+                ? $notFoundType
+                : 'PERMISSION_DENIED'
+        );
+    }
+    if (!$this->_permissions->hasPermissionOver($actor, $permission, $targetGroupIds)) {
+        throw new CTGUserbaseError('PERMISSION_DENIED');
+    }
+}
+```
+
+Every target-ful operation is then literally:
+
+```php
+$this->_requireAnyForm($actor, 'users:update');          // before any read
+$user = $this->_users->findById($userId);                 // the read it does anyway
+$this->_requireOver($actor, 'users:update', $user, $user['group_ids'] ?? [], 'USER_NOT_FOUND');
+```
+
+and for a group target the fourth argument is `[$group['id']]` — a
+group's membership, for scoping purposes, is itself.
+
+Three properties follow mechanically, and each is a design-doc
+requirement that would otherwise have to be re-argued at seven call
+sites:
+
+- **Stage 1 precedes every read.** `_requireAnyForm` touches no storage,
+  so an actor holding neither form is refused having caused no storage
+  access, and the existence of a user or a group is never observable to
+  a caller with no authority.
+- **Absent and foreign are the same observation.** For a scoped-only
+  actor, `_requireOver` throws `PERMISSION_DENIED` on a `null` record
+  and `PERMISSION_DENIED` on a non-overlapping record — the same type,
+  the same `null` details, and therefore byte-identical responses.
+- **A global holder still gets 404.** The `hasPermission` branch is what
+  keeps the pre-groups behavior exactly as it was for every actor whose
+  authority is global, which is every actor an installation without
+  scoped roles has.
+
+`_requireOver` never takes an id and re-reads. It is handed the record
+the operation loaded for its own reasons, which is what makes "no extra
+read is introduced by scoping" a property of the signature.
+
+### Which operation takes which form
+
+| Form | Operations | First step |
+|------|-----------|-----------|
+| **Targetless** | `listRoles`, `createRole`, `updateRole`, `deleteRole`, `listPermissions`, `createPermission`, `updatePermission`, `deletePermission`, `createGroup`, `adminCreateUser`, `bootstrapAdmin` (secret-gated) | `hasPermission` — a scoped permission never satisfies it |
+| **Target-ful** | `adminGetUser`, `adminUpdateUser`, `adminDeleteUser`, `getGroup`, `updateGroup`, `deleteGroup`, `addGroupMember`, `removeGroupMember` | `_requireAnyForm`, then `_requireOver` after the load |
+| **Filtered listing** | `adminListUsers`, `listGroups` | narrow the result rather than refuse |
+
+`adminCreateUser` is targetless on the design doc's explicit ruling: a
+user who does not exist yet is in no group, so a scoped-only holder of
+`users:create` cannot create users, exactly as a scoped-only holder of
+`groups:create` cannot create groups.
+
+`bootstrapAdmin` is unchanged — it is secret-gated and has no actor, so
+neither stage applies to it.
+
+### The membership carve-out
+
+`addGroupMember` and `removeGroupMember` authorize against the **group**,
+never the user. The order of the five steps is normative and is what
+makes the target substitution unexpressible:
+
+1. `_requireAnyForm($actor, 'groups:update')`.
+2. `$group = $this->_groups->findById($groupId)`.
+3. `_requireOver($actor, 'groups:update', $group, [$groupId], 'GROUP_NOT_FOUND')`.
+4. `mayDelegateGroup($actor, $group)`, else `PERMISSION_DENIED`.
+5. `$user = $this->_users->findById($userId)`; `null` throws
+   `USER_NOT_FOUND` — **unconditionally**, whatever form the actor holds
+   `groups:update` in.
+
+Step 5 is the documented carve-out from the Missing-Target Rule, and it
+is a carve-out precisely because the user is not the authorization
+target: a caller who has passed steps 1–4 is already authorized over the
+group and may name any user in the installation. It does **not** go
+through `_requireOver`, and an implementation that routes it through
+`_requireOver` for symmetry has changed behavior.
+
+Then the idempotent write:
+
+```php
+$ids = $user['group_ids'];
+$has = in_array($groupId, $ids, true);
+// add:    if ($has) { return ['status' => 'member_added']; }     // no write
+// remove: if (!$has) { return ['status' => 'member_removed']; }  // no write
+```
+
+An add appends; a remove filters and re-indexes with `array_values`,
+preserving the order of the ids that remain. Both return their status
+whether or not a write happened — the conformance case asserts
+`$users->calls('update') === 0` on the no-op branch, which is only
+expressible because the no-op returns before the write rather than
+writing the same value back.
+
+### Listings under scoped-only authority
+
+```php
+// adminListUsers
+if ($this->_permissions->hasPermission($actor, 'users:read')) {
+    $rows = $this->_users->list($limit, $offset);
+} elseif (in_array('users:read', $actor['scoped_permissions'] ?? [], true)) {
+    $rows = $this->_users->listByGroups($actor['group_ids'] ?? [], $limit, $offset);
+} else {
+    throw new CTGUserbaseError('PERMISSION_DENIED');
+}
+```
+
+`listGroups` has the identical three-branch shape over `groups:read`,
+`$this->_groups->list()`, and
+`$this->_groups->listByIds($actor['group_ids'] ?? [])`.
+
+The filtering happens **in storage**, not after the read. Filtering a
+page of 50 down to the ones the actor may see is not a page of anything:
+`offset` would skip rows the actor cannot see, `limit` would return
+short pages, and the two together make paging non-terminating. This is
+the entire reason `listByGroups` is on the contract rather than being a
+`array_filter` in the operation, and an implementation that calls
+`list()` and filters is non-conforming even though it returns the same
+first page.
+
+An actor in no group receives an empty list, not an error. Both
+`listByGroups([])` and `listByIds([])` return `[]` by contract, so the
+empty case needs no branch of its own.
+
+`listRoles` and `listPermissions` do **not** filter. They are targetless,
+so a scoped-only holder of `roles:read` is refused with
+`PERMISSION_DENIED` rather than handed a narrowed list.
+
+### `group_ids` is not writable from the user side
+
+`adminCreateUser`, `adminUpdateUser`, `register`, and `updateProfile`
+all reject a `group_ids` key with `INVALID_ARGUMENT`. The check is
+`array_key_exists('group_ids', $input)` — a present key with the value
+`[]` is still a rejection, because the rejection is about the key being
+addressable at all, not about the value being non-empty.
+
+`adminCreateUser` and `bootstrapAdmin` insert with `group_ids => []`,
+and `register` likewise. Membership moves through the two membership
+operations and nowhere else, so there is exactly one guarded path to it
+and the target of the check is always the group.
+
+`updateProfile`'s existing rejection list — `email`, `roles`, `status`,
+and every credential field — gains `group_ids` and is otherwise
+unchanged.
+
+### Cascades
+
+| Trigger | Calls | Once? |
+|---------|-------|-------|
+| `deleteRole($name)` | `users.removeRoleFromAll($name)` | exactly once, whatever the number of holders |
+| `deleteRole($name)` | `groups.removeRoleFromAll($name)` | exactly once, whatever the number of conferring groups |
+| `deleteGroup($id)` | `users.removeGroupFromAll($id)`, **then** `groups.delete($id)` | exactly once, whatever the number of members |
+| `deletePermission` / `updatePermission` | `permissions.removeFromRoles` / `renameInRoles` | unchanged — **no group-side pass** |
+
+The role-deletion cascade is now **two** storage calls, one per side, and
+both are required. Leaving the name in groups would reopen the side door
+the user-side cascade closes, one level up: a caller holding
+`roles:create` but not the deleted role's permissions could re-create the
+name and every group that once conferred it would light up again for
+every member at once. The conformance assertion is
+`$users->calls('removeRoleFromAll') === 1` **and**
+`$groups->calls('removeRoleFromAll') === 1` — three holders and two
+groups must not produce five calls.
+
+`deleteGroup`'s two steps are **ordered**: the membership cascade runs
+**before** the group row is deleted. The MySQL binding has
+`fk_members_group ON DELETE CASCADE`, so deleting the row first would
+remove the membership rows itself and `removeGroupFromAll` would then
+report `0` — a correct final state reached by a path the conformance
+case (`$users->calls('removeGroupFromAll') === 1`, returning the member
+count) is written to reject. The port call is the contract; the
+constraint is the backstop.
+
+The permission cascades deliberately add nothing. A group holds role
+names, never permission strings, so a rename or a delete changes what the
+group's roles confer without touching the group record. `renameInRoles`
+and `removeFromRoles` are the whole cascade and a group-side pass would
+be behavior this spec is not permitted to add.
+
+`adminDeleteUser` gains no membership step. The design doc's reason —
+"deleting the record removes its memberships with it" — is satisfied by
+`fk_members_user ON DELETE CASCADE`, so the membership rows go with the
+user row in the same statement, and there is no group-side roster to
+strip. `CTGMemoryUserStorage::delete` must drop the user's memberships
+for the same reason, since it has no constraint to do it.
+
+### The zero-roles gate
+
+`login`, `mfaVerify`, and `refresh` evaluate
+`$this->_permissions->effectiveRoles($user['roles'], $user['group_ids'])`
+and throw `ACCOUNT_LOCKED` when the result is `[]`. The stored `roles`
+list being empty is **not** by itself a lock: a user drawing every role
+from a group authenticates normally. Nothing is written on this path —
+the conformance case asserts `$users->calls('update') === 0` across the
+whole rejected login.
+
+`startSession` and `renewSession` both call
+`resolveGrants($user['roles'], $user['group_ids'])` and hand the result
+to `issue` unchanged. Because both re-resolve on every renewal, a role
+change, a group edit, a membership change, and a flip of a role's
+`scoped` flag all reach an active client within one `access_ttl`.
+
+The `mfa_pending` challenge token is issued with
+`['permissions' => [], 'scoped_permissions' => [], 'group_ids' => []]` —
+three empty lists, present as keys, **including for a user who belongs
+to groups**. Carrying the user's memberships would hand a
+half-authenticated token the material a scoped check is decided on.
+
+---
+
 ## MySQL Schema
 
 The design doc declares SQL schema out of scope because storage is a
 substitutable contract. This spec is where the relational binding lives.
 Target: **MySQL 8.0+ / MariaDB 10.5+** (recursive CTEs for chain
-resolution, JSON functions for role and permission lists).
+resolution, JSON functions for role and permission lists). Ten tables:
+`users`, `roles`, `user_groups`, `user_group_members`, `permissions`,
+`refresh_tokens`, `one_time_tokens`, `recovery_codes`,
+`login_attempts`, `used_jtis`.
+
+**Membership is a relation, not a list value.** A user's group
+memberships are rows in a junction table keyed by both ids, not a JSON
+column on the user row — see
+[Why membership is a junction table](#why-membership-is-a-junction-table)
+below. Roles and permissions stay JSON lists, because a role's
+permission list is an **ordered value belonging to the role**, while a
+membership is an edge between two id-keyed entities that both exist
+independently. The two are not the same shape and are not stored the
+same way.
 
 ```sql
 -- charset/collation: utf8mb4 with a binary collation, because every
@@ -1592,9 +2260,45 @@ CREATE TABLE users (
 CREATE TABLE roles (
     name        VARCHAR(64)     NOT NULL,
     permissions JSON            NOT NULL,
+    -- NOT NULL with no DEFAULT: `scoped` is a required field on both
+    -- definition operations, so there is no value a writer that omitted
+    -- it should get. A column default would supply one.
+    scoped      TINYINT(1)      NOT NULL,
     created_at  BIGINT UNSIGNED NOT NULL,
     updated_at  BIGINT UNSIGNED NOT NULL,
     PRIMARY KEY (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- The GROUP ENTITY table. Named `user_groups` rather than `groups`
+-- because GROUPS is a reserved word in MySQL 8.0 (the window-frame
+-- unit), and a table whose every statement needs backticks is a
+-- standing trap: the first statement written without them is a syntax
+-- error found at runtime. `user_groups` needs no quoting anywhere and
+-- reads correctly next to `user_group_members`.
+CREATE TABLE user_groups (
+    id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    name       VARCHAR(64)     NOT NULL,
+    roles      JSON            NOT NULL,
+    created_at BIGINT UNSIGNED NOT NULL,
+    updated_at BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_user_groups_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- The MEMBERSHIP relation. The composite primary key is what makes
+-- membership idempotent by construction: a user cannot be in a group
+-- twice, so `addGroupMember` is an INSERT IGNORE and needs no read to
+-- decide. idx_members_group is the index the membership filter and the
+-- membership cascade both drive from.
+CREATE TABLE user_group_members (
+    user_id  CHAR(32)        NOT NULL,
+    group_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (user_id, group_id),
+    KEY idx_members_group (group_id),
+    CONSTRAINT fk_members_user
+        FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+    CONSTRAINT fk_members_group
+        FOREIGN KEY (group_id) REFERENCES user_groups (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE permissions (
@@ -1674,13 +2378,34 @@ CREATE TABLE used_jtis (
 ```
 
 **The schema seeds nothing.** No `admin` row, no `user` row, no reserved
-permission rows. Both reserved roles and all eighteen reserved
+permission rows, and — because the library defines no groups at all —
+no group rows. Both reserved roles and all twenty-two reserved
 permissions are fixed in code
 (`CTGPermissionService::ADMIN_PERMISSIONS` / `USER_PERMISSIONS`), and the
 doc is explicit that they are "never rows" in storage and must resolve
 with storage empty or failing.
 
-**No foreign keys anywhere.** `adminDeleteUser` cascades by *revoking*
+**The two membership foreign keys are the only foreign keys in the
+schema, and they are deliberate.** Everywhere else the doc pins an
+observable partially-stripped state that a constraint would make
+unrepresentable. Membership is the opposite case: there is no state in
+which a membership row should outlive either end of it, and a membership
+naming a user or a group that does not exist is not a state this library
+can produce or repair. `ON DELETE CASCADE` on both sides is therefore
+the relational statement of a rule the design doc already makes —
+"deleting the record removes its memberships with it".
+
+One consequence is worth stating plainly: **the foreign key makes a
+membership referencing a nonexistent group structurally impossible in
+MySQL.** The design doc's unknown-group rule — an id that resolves to
+nothing contributes nothing, raises nothing, and is echoed unchanged
+into `group_ids` — therefore remains reachable only through
+`CTGMemoryGroupStorage`, which has no referential integrity. The rule is
+still normative and still implemented; the conformance cases that pin it
+run against the memory doubles, and the staging suite cannot construct
+the state to test it.
+
+**No other foreign keys.** `adminDeleteUser` cascades by *revoking*
 refresh tokens and *invalidating* one-time tokens and only then deletes
 the user row, and the doc pins the observable partially-stripped state
 that a mid-cascade failure leaves behind (Administration — Users: "the
@@ -1689,27 +2414,97 @@ rows the doc requires to survive as revoked, and an `ON DELETE RESTRICT`
 would refuse the delete outright. Referential integrity is the
 operation's job, by design.
 
+
+#### Why membership is a junction table
+
+Roles live in a JSON list on the user row; memberships do not. The two
+look alike in the design doc — both are lists on the user record — and
+storing them the same way was considered and rejected.
+
+A role name is an **ordered value belonging to the user**: it names
+something that may or may not exist, the design doc requires an unknown
+name to contribute nothing rather than to be an error, and the order of
+the list is observable. That is a value, and a JSON list is how this
+schema stores values.
+
+A membership is an **edge between two id-keyed entities that both exist
+independently**. `users` has a primary key, `user_groups` has a primary
+key, and a membership is the pair. Storing it as a value on one end
+means the database cannot state the one invariant that actually holds —
+that both ends exist — and every operation that depends on it has to
+re-establish it in PHP. The junction table lets the schema say it once:
+
+- **Integrity is declared, not maintained.** `fk_members_group` makes a
+  membership naming a deleted group unrepresentable, and
+  `fk_members_user` does the same for a deleted user. Under a JSON
+  column both are ordinary states the application has to avoid producing
+  and has to tolerate reading.
+- **The cascades become single statements with the right return
+  value.** `removeGroupFromAll` is `DELETE … WHERE group_id = ?`, whose
+  affected-row count *is* the number of users changed. Under a JSON
+  column it was an `UPDATE` that had to find an integer's index inside a
+  JSON array and splice it out while preserving the order of the rest —
+  which `JSON_SEARCH` cannot do at all (it matches strings only) and
+  `JSON_ARRAYAGG` cannot do deterministically (its element order is
+  unspecified). The only working form needed `JSON_TABLE`, which raised
+  the MariaDB floor to 10.6 for one statement.
+- **The membership filter is indexed and pages correctly.**
+  `listByGroups` is an `EXISTS` over `idx_members_group`. Under a JSON
+  column it was an OR of `JSON_CONTAINS` calls — a full table scan, with
+  one predicate per supplied id, on the one query whose whole reason for
+  existing is that filtering after the read breaks paging.
+- **Membership is idempotent by construction.** `PRIMARY KEY (user_id,
+  group_id)` means a user cannot be in a group twice, so `addGroupMember`
+  is an `INSERT IGNORE` and the design doc's idempotence requirement is a
+  property of the key rather than of a `in_array` check the application
+  has to remember to write.
+- **The reserved-word problem disappears with the name.** `GROUPS` is
+  reserved in MySQL 8.0; `user_groups` is not, needs no quoting
+  anywhere, and reads correctly beside `user_group_members`.
+
+What it costs, stated: a user record is no longer one row, so reading
+one costs a second query, and `users.update($id, ['group_ids' => …])`
+reconciles child rows inside a transaction instead of writing a column.
+The port contract is unchanged either way — `UserStorage` still has
+exactly the methods the design doc lists, `group_ids` is still a key on
+the user record shape, and nothing above the storage boundary knows
+which of the two shapes is underneath.
+
 ### Storage implementation notes
 
 | Concern | Approach |
 |---------|----------|
-| Id generation | `bin2hex($random->bytes(16))` inside the storage class, for `users`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `permissions`. `roles` is keyed by `name`; `used_jtis` by `jti`; `login_attempts` uses `AUTO_INCREMENT` (its record shape has no id). |
-| `roles` / `permissions` JSON | `json_encode` of a **list**; decoded with `json_decode($v, true)` and `array_values`. JSON arrays preserve order, which the doc requires ("leaving that role's other permissions and their order unchanged"). |
+| Id generation | `bin2hex($random->bytes(16))` inside the storage class, for `users`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `permissions`. `roles` is keyed by `name`; `used_jtis` by `jti`; `login_attempts` and **`user_groups`** use `AUTO_INCREMENT`. Group ids are the one identifier the design doc types as an `int` and requires storage to assign, so `GroupStorage::insert` returns `(int) $db->lastInsertId()` — never a random hex id, and never a caller-supplied value. `user_group_members` has no surrogate id; its key is the pair. |
+| JSON list columns | `users.roles`, `roles.permissions`, and `user_groups.roles`: `json_encode` of a **list**; decoded with `json_decode($v, true)` and `array_values`. JSON arrays preserve order, which the doc requires ("leaving that role's other permissions and their order unchanged"). `group_ids` is **not** among them — it is assembled from the junction, below. |
+| `group_ids` element type | Entries are cast to `int` **in the storage class** — `(int) $row['group_id']`. PDO returns integer columns as strings under some drivers, and `hasPermissionOver` intersects that list against the token's, so a `"7"` would silently fail to overlap `7`. One guard, at the boundary. See [JC-19](#language-specific-decisions). |
+| `group_ids` assembly | A **second query**, never a `JSON_ARRAYAGG` or `GROUP_CONCAT` in the row query: `SELECT user_id, group_id FROM user_group_members WHERE user_id IN (…) ORDER BY user_id, group_id ASC`, grouped in PHP. `JSON_ARRAYAGG`'s element order is unspecified in MySQL 8.0 and cannot be pinned with `ORDER BY`, and a `group_ids` whose order varies between reads makes `effectiveRoles`'s output order — which conformance cases assert exactly — non-deterministic. `findById` / `findByEmail` issue the same query for one id. `list` and `listByGroups` issue it once for the whole page, so a page costs two round trips regardless of its size. A user with no rows gets `[]`, never a missing key. |
+| `group_ids` ordering | **Ascending by `group_id`**, always. It is deterministic, it is the same order on every read, and it is the order every conformance case in the design doc happens to state. It is *not* enrolment order — see [JC-23](#language-specific-decisions). |
+| `roles.scoped` | `TINYINT(1)`, read back as `(bool)` in the storage class. The record shape types it `bool`, so a storage class returning `0`/`1` is non-conforming: `mayDelegateRole` passes it straight into `mayGrant`'s `bool` parameter, and under `strict_types=1` an `int` there is a `TypeError` rather than a silent coercion — which is the good failure, but it is a failure. |
 | `status` column | `VARCHAR`, deliberately **not** `ENUM`: the doc requires an unrecognized stored status (written by a migration or a second writer) to be readable and to fail closed *without being rewritten* (Status Values). `ENUM` would make that state unrepresentable. |
 | `users.list` ordering | `ORDER BY created_at ASC, id ASC` — the doc's stable paging tiebreak. |
 | `existsWithRole` | `SELECT 1 FROM users WHERE JSON_CONTAINS(roles, JSON_QUOTE(?)) LIMIT 1`. |
+| `listByGroups` | `SELECT u.* FROM users u WHERE EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = u.id AND m.group_id IN (…)) ORDER BY u.created_at ASC, u.id ASC LIMIT ? OFFSET ?` — one placeholder per id. `EXISTS` rather than a `JOIN` so no `DISTINCT` is needed: a user in two of the supplied groups must appear once, and a join that returned them twice would corrupt the page. The predicate is in the `WHERE` clause, driven by `idx_members_group`, so `limit` and `offset` page over the filtered set and a page of 50 is a page of 50. An empty `$groupIds` returns `[]` **without issuing a query** — the contract says an empty list matches nothing, and `IN ()` is a syntax error. |
+| `removeGroupFromAll` | `DELETE FROM user_group_members WHERE group_id = ?`, returning the affected-row count — which is exactly the number of user records changed, because the primary key makes at most one row per (user, group). One statement, one round trip, no read-modify-write, and no ordering concern: removing an edge cannot disturb the order of the edges that remain. |
+| `removeGroupFromAll` vs the FK | `fk_members_group ON DELETE CASCADE` already removes those rows when the group row is deleted, so in MySQL the explicit call is redundant. **It is still normative and still called.** `CTGAdminOperations::deleteGroup` issues `users.removeGroupFromAll($id)` **before** `groups.delete($id)`, so the count is observed while the rows are still there; the port method is the contract every storage binding implements, `CTGMemoryUserStorage` has no referential integrity and needs it, and the design doc pins a conformance case that counts the call exactly once. Reordering the two — or dropping the call because the FK covers it — makes the count zero and the case fail, which is the case doing its job. |
+| Membership writes | `users.update($id, ['group_ids' => $new])` reconciles the junction inside one transaction: `DELETE FROM user_group_members WHERE user_id = ? AND group_id NOT IN (…)` then `INSERT IGNORE INTO user_group_members (user_id, group_id) VALUES …`. `INSERT IGNORE` is what makes a re-add a no-op at the storage layer, and the composite primary key is what makes `INSERT IGNORE` correct rather than lossy. The operation layer still returns before calling `update` at all on an idempotent no-op, so `calls('update') === 0` holds — the storage-level idempotence is a second line, not the first. A `$new` of `[]` deletes every row for the user; `NOT IN ()` is a syntax error, so the empty case is an unconditional `DELETE … WHERE user_id = ?` with no second clause. |
+| `GroupStorage.removeRoleFromAll` | The `users.removeRoleFromAll` statement with `user_groups` in place of `users` — **including the LIKE-escape argument**. Group role lists hold role names, which legally contain `_`, so the hazard below applies to this statement identically and for the same reason. |
+| `GroupStorage.list` / `listByIds` | `ORDER BY name ASC`. `listByIds` is `WHERE id IN (…)` with one placeholder per id, in the same name order; an empty input returns `[]` without a query. |
+| `GroupStorage.delete` | `DELETE FROM user_groups WHERE id = ?`. `fk_members_group` removes any surviving membership rows, which after `deleteGroup`'s explicit cascade is none — the constraint is the backstop for a row written outside this library, not the mechanism. |
 | `removeRoleFromAll` | One statement, one round trip — see [the escaping hazard](#json_search-is-a-like-match) below for why the fourth argument is not optional. `'one'` is sufficient because a user's role list is deduplicated, so a name appears at most once. Returns the affected-row count. |
 | `countFailuresSince` | `WHERE identifier = ? AND success = 0 AND created_at >= ? AND created_at > COALESCE((SELECT MAX(created_at) FROM login_attempts WHERE identifier = ? AND success = 1), 0)` — strictly more recent than the last success, per the contract's stated semantics. The in-memory double uses the identical strict comparison. |
 | `rotateRefreshToken` atomicity | `UNIQUE KEY uq_refresh_parent (parent_id)`. Two concurrent rotations of one token both attempt a successor with the same `parent_id`; exactly one insert survives, and the loser re-reads the presented record, finds it revoked, and takes the reuse path. This is the doc's "unique constraint on `parent_id`" option, made concrete. |
 | `revokeChain` | Inside one transaction: a recursive CTE collecting the transitive closure over `parent_id`/`replaced_by_id` in both directions, then one `UPDATE … SET revoked_at = ? WHERE id IN (…) AND revoked_at IS NULL`. Returns the number of rows **this call** actually revoked; already-revoked members count as chain membership but not toward the return value. |
 | `renameInRoles` / `removeFromRoles` | Inside one transaction: `SELECT name, permissions FROM roles WHERE JSON_CONTAINS(permissions, JSON_QUOTE(?)) FOR UPDATE`, rewrite each list in PHP preserving order, write back. The row locks are what make a partial cascade unreachable, which is why the doc made these storage operations instead of an operation-layer loop. |
 | `findByHash` (recovery codes) | `SELECT … WHERE user_id = ? AND code_hash = ?` with **no** `used_at` predicate. The unused-only variant is gone from the contract: an unused-only lookup returns null for both "never issued" and "already spent" and collapses the distinction `RECOVERY_CODE_INVALID` and `RECOVERY_CODE_ALREADY_USED` exist to draw. **Test-author note:** `uq_recovery_user_hash` is a real uniqueness constraint, so a scripted random source that emits the same octets twice inside one `generate()` produces two identical code hashes and the second insert fails. Script distinct octets per code, or the failure looks like a storage bug rather than a fixture bug. |
-| Errors | `CTGDBError` is not translated. There is no error type in the doc's 51-type table for a storage failure, and adding one is forbidden, so it propagates unchanged and reaches the endpoint layer as a non-`CTGUserbaseError` throwable → 500 `"Internal error"`. |
+| Errors | `CTGDBError` is not translated. There is no error type in the doc's 53-type table for a storage failure, and adding one is forbidden, so it propagates unchanged and reaches the endpoint layer as a non-`CTGUserbaseError` throwable → 500 `"Internal error"`. |
 
-`deleteRole`'s user cascade is `users.removeRoleFromAll($name)` — one
-atomic operation, one statement, no paging. "No dangling role name
-survives a deletion" is therefore a property of the statement rather than
-of a loop that could be interrupted halfway.
+`deleteRole` cascades on **both** sides: `users.removeRoleFromAll($name)`
+and `groups.removeRoleFromAll($name)`, each one atomic operation, one
+statement, no paging. "No dangling role name survives a deletion" is
+therefore a property of two statements rather than of a loop that could
+be interrupted halfway, and it holds for group records as well as user
+records. `deleteGroup`'s cascade is `users.removeGroupFromAll($id)`,
+under the same rule.
 
 #### `JSON_SEARCH` is a LIKE match
 
@@ -1747,11 +2542,16 @@ it is gone. The conformance case that catches its removal: register roles
 `deleteRole('ops_role')` — that user must still hold `opsxrole`
 afterwards, and `modifiedIds()` must not contain their id.
 
+`CTGMysqlGroupStorage::removeRoleFromAll` is the **same statement over
+`user_groups`** and carries the same escape argument for the same
+reason: a group's `roles` list holds role names, and a group conferring
+`opsxrole` must survive `deleteRole('ops_role')` untouched. The
+conformance case is the one above with a group in place of the user, and
+`CTGMemoryGroupStorage::modifiedIds()` is what expresses it.
+
 `renameInRoles` and `removeFromRoles` take the same care where they match
 permission strings, which may contain any non-whitespace character and so
 can carry `%` and `_` too.
-
----
 
 ## Endpoint Binding
 
@@ -1762,15 +2562,32 @@ alongside automatic headers, and a bodyless 204.
 
 ### Item endpoints
 
-The four item endpoints take their id as a **required query parameter**
-on a **singular** path:
+The five item endpoints take their id as a **required query parameter**
+on a **singular** path, and the one relationship endpoint carries both
+identifiers the same way:
 
 | Endpoint | Method(s) | Operation(s) |
 |----------|-----------|--------------|
 | `/me/session?id=…` | DELETE | `revokeSession` |
 | `/admin/user?id=…` | GET, PATCH, DELETE | `adminGetUser`, `adminUpdateUser`, `adminDeleteUser` |
+| `/admin/group?id=…` | GET, PATCH, DELETE | `getGroup`, `updateGroup`, `deleteGroup` |
 | `/admin/role?name=…` | PUT, DELETE | `updateRole`, `deleteRole` |
 | `/admin/permission?name=…` | PUT, DELETE | `updatePermission`, `deletePermission` |
+| `/admin/group/member?id=…&user_id=…` | POST, DELETE | `addGroupMember`, `removeGroupMember` |
+
+The membership endpoint is the design doc's relationship form: a
+singular noun naming the relationship, with both identifiers as query
+parameters, `id` being the **group** because the group is what the
+operation authorizes against. The parameter order carries no meaning.
+
+`/admin/group?id=` uses **PATCH**, not PUT, because both of its body
+fields are optional and an omitted one is untouched — the same
+convention `/admin/user?id=` follows. `/admin/role?name=` keeps PUT
+because its body is the role's complete intended state, and now that
+`scoped` is required alongside `permissions`, that is more literally
+true than it was. A present `roles` list on `PATCH /admin/group` still
+replaces the stored list wholesale: PATCH governs which fields are
+addressed, not how a present list is applied.
 
 **This is not a binding decision.** These are the paths the design doc's
 endpoint table now states, for every implementation in every language —
@@ -1789,9 +2606,9 @@ spelling difference.
 
 ### Endpoint file layout
 
-Twenty-five scripts — one per **path**, not one per table row
-(api-server Core Concept 1). The design doc's endpoint table has 34
-method rows across 25 distinct paths, and api-server binds methods
+Twenty-eight scripts — one per **path**, not one per table row
+(api-server Core Concept 1). The design doc's endpoint table has 41
+method rows across 28 distinct paths, and api-server binds methods
 per-endpoint, so `/me` is one script carrying GET and PATCH,
 `/admin/user` is one carrying GET, PATCH, and DELETE, and so on. Scripts
 ship in
@@ -1832,13 +2649,21 @@ endpoints/
     ├── user.php                  GET, PATCH, DELETE /admin/user?id=
     ├── roles.php                 GET, POST /admin/roles
     ├── role.php                  PUT, DELETE /admin/role?name=
+    ├── groups.php                GET, POST /admin/groups
+    ├── group/
+    │   ├── index.php             GET, PATCH, DELETE /admin/group?id=
+    │   └── member.php            POST, DELETE /admin/group/member?id=&user_id=
     ├── permissions.php           GET, POST /admin/permissions
     └── permission.php            PUT, DELETE /admin/permission?name=
 ```
 
-`/me` and `/me/email` are directories with an `index.php`, which requires
-`DirectoryIndex index.php` (Apache) or the equivalent `index` directive
-(nginx) — the same deployment expectation api-server already carries.
+`/me`, `/me/email`, and `/admin/group` are directories with an
+`index.php`, which requires `DirectoryIndex index.php` (Apache) or the
+equivalent `index` directive (nginx) — the same deployment expectation
+api-server already carries. `/admin/group` is a directory rather than a
+`group.php` for the reason `/me/email` is: it has a child path
+(`/admin/group/member`), and a file and a directory cannot share a name.
+`/admin/user` stays a flat `user.php` because it has none.
 
 `admin/bootstrap.php` (the endpoint) is distinct from `bootstrap.php`
 (the wiring include); the wiring file sits outside the document root in a
@@ -1941,6 +2766,81 @@ Fixed rules across every script:
    the content-type rejection — disclose no more than ours do. Both reads
    come from the single configured value; there is no second setting to
    keep in step.
+
+### Group and scope parameter declarations
+
+The seven new rows and the two amended ones, as parameter declarations.
+Everything else about the scripts is the shape above.
+
+| Path | Method | Declarations |
+|------|--------|--------------|
+| `/admin/roles` | POST | `requiredBodyParam('name', roleName())`, `requiredBodyParam('permissions', permissionStringList())`, `requiredBodyParam('scoped', strictBool())` |
+| `/admin/role?name=` | PUT | `requiredQueryParam('name', roleName())`, `requiredBodyParam('permissions', permissionStringList())`, `requiredBodyParam('scoped', strictBool())` |
+| `/admin/groups` | GET | none |
+| `/admin/groups` | POST | `requiredBodyParam('name', groupName())`, `bodyParam('roles', roleNameList())` |
+| `/admin/group?id=` | GET | `requiredQueryParam('id', groupId())` |
+| `/admin/group?id=` | PATCH | `requiredQueryParam('id', groupId())`, `bodyParam('name', groupName())`, `bodyParam('roles', roleNameList())` |
+| `/admin/group?id=` | DELETE | `requiredQueryParam('id', groupId())` |
+| `/admin/group/member?id=&user_id=` | POST | `requiredQueryParam('id', groupId())`, `requiredQueryParam('user_id', CTGValidator::string())` |
+| `/admin/group/member?id=&user_id=` | DELETE | the same two |
+
+Four things about that table are normative and are the places an
+implementation goes wrong quietly:
+
+1. **`scoped` is `requiredBodyParam`, and its validator is
+   `strictBool()`.** An absent `scoped` is a **parameter failure** —
+   400, `{"success": false, "result": {"scoped": "Required"}}`, and the
+   operation never runs. The same absence reaching
+   `CTGAdminOperations::createRole` directly is `INVALID_ARGUMENT` and
+   therefore 422. Both are correct: at the boundary a required
+   parameter's absence is a parameter failure, and the core owns the
+   rule for callers who bypass the boundary. The core's check must
+   therefore exist too, and must not be assumed to have been done
+   upstream.
+2. **`strictBool()` and not `CTGValidator::bool()`.** api-server's
+   `bool()` preps the strings `"true"` and `"false"` into booleans. The
+   design doc requires `scoped: "true"` to be a 400 keyed `scoped`, and
+   requires `null`, `0`, `1`, and `"false"` to fail the same way. A
+   lenient validator turns every one of those into a silently accepted
+   role definition, which is the widening the required-field rule exists
+   to prevent.
+3. **`bodyParam('roles', …)` on `createGroup` is optional and defaults
+   in the core, not at the endpoint.** The design doc gives the default
+   as `[]` in `createGroup` step 2; declaring a default at the endpoint
+   would mean the core's default was never exercised and a direct caller
+   would get a different answer.
+4. **`user_id` uses `CTGValidator::string()`, not `opaque()`.** An
+   empty `user_id` is a malformed request, not a lookup that should
+   reach the core and come back `USER_NOT_FOUND` — unlike the token and
+   password parameters, whose emptiness the design doc pins to a core
+   error type. `id` uses `groupId()`, which accepts the decimal-string
+   form every query parameter arrives in and hands the core an `int`.
+
+Response shapes, per the endpoint table:
+
+- `POST /admin/groups` → **201** with the group entry, carrying the
+  storage-assigned `id`.
+- `GET`/`PATCH /admin/group?id=` → 200 with the group entry.
+- `DELETE /admin/group?id=` → **204, no body at all** — not an empty
+  envelope — like every other item DELETE.
+- `POST /admin/group/member` → **200**,
+  `{"success": true, "result": {"status": "member_added"}}` — the status
+  shape in the envelope, like every other administrative POST that
+  returns one.
+- `DELETE /admin/group/member` → **204, no body at all**, like every
+  other item DELETE. The asymmetry between the two membership methods is
+  the table's existing method convention, not a difference in what the
+  two operations do; `removeGroupMember` still returns
+  `['status' => 'member_removed']` from the core and the endpoint
+  discards it, exactly as `revokeSession` already does.
+
+None of these endpoints checks a permission. Scoping is invisible at the
+boundary: the operation runs both stages itself and throws
+`PERMISSION_DENIED`, which maps to one 403 envelope whatever produced
+it — lacking the permission entirely, holding it only scopewise against
+a foreign target, or holding it only scopewise against a target that
+does not exist. The endpoint layer states the permission's **name** in
+the table and never its form.
 
 ### JSON-only bodies
 
@@ -2094,13 +2994,14 @@ exactly. Two envelope shapes come out of it:
 | `TOTP_NOT_ENABLED`, `TOTP_ALREADY_ENABLED`, `TOTP_SETUP_NOT_STARTED`, `EMAIL_CHANGE_NOT_PENDING` | 409 | the type name as the message |
 | `EMAIL_ALREADY_IN_USE` | 409 | `"Email address unavailable"` |
 | `ROLE_ALREADY_EXISTS` | 409 | `"Role already exists"` |
+| `GROUP_ALREADY_EXISTS` | 409 | `"Group already exists"` |
 | `ROLE_RESERVED` | 409 | `"Role is reserved"` |
 | `PERMISSION_ALREADY_EXISTS` | 409 | `"Permission already exists"` |
 | `PERMISSION_RESERVED` | 409 | `"Permission is reserved"` |
 | `ADMIN_EXISTS` | 409 | `"Already initialized"` |
 | `RESET_TOKEN_*`, `VERIFICATION_TOKEN_*` | 422 | `"Invalid or expired token"` |
 | `EMAIL_INVALID`, `PASSWORD_TOO_SHORT`, `PASSWORD_TOO_LONG`, `PASSWORD_POLICY_VIOLATION`, `INVALID_ARGUMENT` | 422 | the error's own `msg` (+ `details.failed`) |
-| `USER_NOT_FOUND`, `SESSION_NOT_FOUND`, `SESSION_NOT_OWNED`, `ROLE_NOT_FOUND`, `PERMISSION_NOT_FOUND` | 404 | `"Resource not found"` |
+| `USER_NOT_FOUND`, `SESSION_NOT_FOUND`, `SESSION_NOT_OWNED`, `ROLE_NOT_FOUND`, `PERMISSION_NOT_FOUND`, `GROUP_NOT_FOUND` | 404 | `"Resource not found"` |
 | `SIGNING_KEY_INVALID` | 500 | `"Internal error"` |
 
 `details` is included in the map-shaped envelope **only** when `expose`
@@ -2108,7 +3009,14 @@ resolves true; `expose` defaults to the constructor's
 `expose_error_details`, which is the design doc's config key. The core
 always populates `$data`; the endpoint layer decides what escapes.
 
-`toHttpError` must return a status for **every** one of the 51 types
+`GROUP_NOT_FOUND`'s 404 response is **byte-identical** to
+`USER_NOT_FOUND`'s in both `expose_error_details` settings, because
+neither carries `details`. That identity is load-bearing: it is half of
+what makes a scoped actor's 403 and a global actor's 404 the only two
+observable outcomes, with nothing in either distinguishing which record
+was missing.
+
+`toHttpError` must return a status for **every** one of the 53 types
 (conformance: "no error type maps to nothing"). Any type not listed above
 is a programming error and maps to 500 `"Internal error"`; a conformance
 case walks `CTGUserbaseError::TYPES` and asserts a status comes back for
@@ -2120,8 +3028,10 @@ each.
 
 Every decision below is a PHP choice the design doc left open. The last
 column is the design-doc section that authorizes it. JC-1 through JC-15
-were ruled and confirmed; JC-16 and JC-17 arise from the two-class split
-and are flagged for ruling.
+were ruled and confirmed; JC-16 through JC-18 arise from the two-class
+split and the mail-event constants and are flagged for ruling; JC-19
+through JC-23 arise from the groups and scoped-roles amendment and were
+ruled with it.
 
 | # | Decision | Rationale | Design-doc authority |
 |---|----------|-----------|----------------------|
@@ -2143,6 +3053,11 @@ and are flagged for ruling.
 | **JC-16** *(flagged)* | `CTGAdminOperations` binds `CTGAuthOperations` and delegates the attempt-delay policy and the shared email/password validation to it | `bootstrapAdmin` must apply `checkAttempt` and must validate email and password, but the doc defines `checkAttempt` exactly once, under Auth Flows. The alternatives are duplicating the rule in two classes or lifting it into a third — both worse. This is a binding the doc does not name, so it is flagged rather than assumed. | bootstrapAdmin steps 2 and 5 (attempt policy under the fixed identifier `"bootstrap"`; "validate `password` against the password policy"); adminCreateUser step 1; Attempt Delay Policy |
 | **JC-18** *(new — flagged)* | The thirteen mail event names are constants **on the `Mailer` interface**, not on a separate holder class | The names are the contract between the library and whatever the caller binds, so an implementer writing a mailer has them in the one file they are already opening, and `Mailer::EVENTS` is available for an exhaustiveness assertion. The alternative — a `CTGMailEvents` holder in the root namespace — was rejected as a class that exists only to hold thirteen strings the interface could carry. Flagged because the doc names no constant surface either way. | Mail Events (the closed event set) |
 | **JC-17** *(new — flagged)* | One shared configuration map, consumed by both operation constructors, each validating the keys it uses | A value like `password_min_length` must mean one thing across `register` and `adminCreateUser`; two maps would let them drift. Recommended and specified as such, but it is a spec-level structuring choice the doc does not make. | Configuration; Auth Flows → Construction |
+| **JC-19** | `group_ids` entries and `$groupRecord['id']` are PHP `int` above the storage boundary, cast once in the storage class | The doc types them `int`. `hasPermissionOver` intersects two lists, and PDO returns integer columns as strings under some drivers, so a `"7"` would silently fail to overlap `7`. One guard at the boundary instead of one in every predicate. | Data Shapes → Group record; `hasPermissionOver` |
+| **JC-20** *(new — flagged)* | Every claim-list membership test is `in_array(…, true)`; every claim read is guarded with `is_array()` | `strict_types` governs parameters, not `in_array`'s internal comparison, so a loose test makes `"0"` and `0` interchangeable inside a permission list. The doc says "absence never grants" and "the result is false if the claim is not a list"; this is its mechanical form. | `hasPermission`; `hasPermissionInAnyForm` |
+| **JC-21** | Memberships are a junction table (`user_group_members`), not a JSON column on the user row; the group entity table is `user_groups` | A membership is an edge between two id-keyed entities, so the schema can declare the invariant instead of the application maintaining it: two `ON DELETE CASCADE` foreign keys, a composite primary key that makes membership idempotent by construction, an indexed `EXISTS` for the membership filter, and `DELETE … WHERE group_id = ?` for the cascade — whose affected-row count is already the answer. The engine floor stays MySQL 8.0+ / MariaDB 10.5+ because no `JSON_TABLE` is needed. The `user_groups` name also sidesteps `GROUPS` being reserved in MySQL 8.0, so no statement needs backticks. Full rationale under [Why membership is a junction table](#why-membership-is-a-junction-table). | `UserStorage.removeGroupFromAll` / `listByGroups`; SQL schema is the implementation's concern |
+| **JC-23** | `group_ids` is assembled by a second query ordered **ascending by group id**, not in enrolment order | The junction has no position column, and `JSON_ARRAYAGG`/`GROUP_CONCAT` do not guarantee element order in MySQL 8.0. Ascending by id is deterministic, identical on every read, and matches every membership order the design doc's conformance cases state. It is a visible difference from the doc's `addGroupMember` step 6, which says "append it": a user in group `5` who is added to group `1` reads back `[1, 5]`, not `[5, 1]`. No conformance case pins enrolment order, and `effectiveRoles`'s output order — which *is* pinned — stays deterministic either way. `CTGMemoryUserStorage` sorts identically so the two bindings agree. | `addGroupMember` step 6; `effectiveRoles` (group order determines role order) |
+| **JC-22** *(new — flagged)* | `strictBool()` is a bespoke validator, not `CTGValidator::bool()` | api-server's `bool()` preps `"true"`/`"false"` into booleans. The doc requires `scoped: "true"` to be a 400 keyed `scoped` with no coercion, and lists `null`, `0`, `1`, and `"false"` as failures too. | Validation Rules → Role Scope Flag; Endpoint conformance cases |
 
 ---
 
@@ -2217,9 +3132,11 @@ secret, so there is nothing a rate limit there would protect.
 test source of truth; this spec adds no cases and softens none.
 
 **Conformance suite** — `ctg-php-test` pipelines over the doubles in
-`CTG\Userbase\Testing`: fixed clock, scripted random, in-memory storage,
-recording mailer, identity cipher, counting hasher (with the deliberate
-space in `"hash: dummy"` preserved), parameter-parity hasher. No
+`CTG\Userbase\Testing`: fixed clock, scripted random, in-memory storage
+(nine of them now, `CTGMemoryGroupStorage` included), recording mailer,
+identity cipher, counting hasher (with the deliberate space in
+`"hash: dummy"` preserved), parameter-parity hasher, and `CTGFixedGrants`
+for the scoped-authority actors. No
 database, no HTTP server. The endpoint cases are request-shape-in /
 response-shape-out: they call `toHttpError`, the cookie helpers, and the
 handler closures directly.
@@ -2231,8 +3148,26 @@ exact-token cases remain assertable; the mailer stays a recording double.
 Because this package has composer runtime dependencies, the staging image
 needs the local Dockerfile override that installs the `zip` extension.
 
-**Release gates** — the ten audits in the design doc's Release Gates
-section are part of shipping, in particular: grep for `time()`,
+**Release gates** — the **eleven** audits in the design doc's Release
+Gates section are part of shipping. Two are new or materially changed by
+this amendment and are the ones a PHP implementation can fail quietly:
+
+- **Gate 9 — no scoped permission satisfies a targetless check.** Grep
+  for `scoped_permissions` across `src/`. Every hit must be inside
+  `CTGPermissionService::hasPermissionInAnyForm`,
+  `hasPermissionOver`, `mayGrant`'s scoped branch, or one of the two
+  filtered listings in `CTGAdminOperations`. A hit anywhere else is the
+  gate failing.
+- **Gate 10 — every write that moves authority is downstream of a
+  check.** Grep for writes to `users.roles`, `users.group_ids`,
+  `roles.permissions`, `roles.scoped`, `user_groups.roles`, and
+  `user_group_members`. Each
+  must sit below a `mayGrant`, `mayDelegateRole`, or `mayDelegateGroup`
+  call. The only exemptions are `register` and `bootstrapAdmin`, both of
+  which assign the reserved role fixed in code and **no group**; the
+  four cascades are downstream of their own operation's check.
+
+The rest are unchanged, in particular: grep for `time()`,
 `random_bytes`, `random_int`, and `mt_rand` and expect hits only inside
 `CTG\Userbase\Util` and `CTG\Userbase\Storage`; grep for `===` on secret
 material and expect `hash_equals` instead; confirm
@@ -2256,8 +3191,24 @@ would otherwise creep back in:
 - No SMTP transport, templating, or delivery.
 - No scheduled cleanup job for expired rows — an operational task against
   the tables above.
-- No role seeding, no migration framework, no configuration loading.
-- No `PASSWORD_BREACHED`, no `REFRESH_TOKEN_REVOKED`, no RS256.
+- No role or **group** seeding, no migration framework, no configuration
+  loading, and no upgrade or migration path of any kind: `schema/mysql.sql`
+  is the v1 schema, not a diff against something earlier. The library defines two roles in code and **no groups at
+  all**; there is no reserved group, no everyone-group, and no group
+  zero.
+- No **nested or hierarchical groups**. A group holds role names and
+  nothing else; a user's effective role set is a union one level deep,
+  which is what keeps resolution terminating and order-independent.
+- No **group-scoped roles, registries, or permission catalogs**. A group
+  names roles that exist installation-wide; it does not own a role and
+  cannot define one. Full multi-tenancy is a Future Extension in the
+  design doc and must not be anticipated here.
+- No **restricting permission form**. The design doc records this as a
+  rejection rather than a deferral; a permission whose meaning is that
+  it limits its holder must not appear.
+- No `PASSWORD_BREACHED`, no `REFRESH_TOKEN_REVOKED`, no
+  `GROUP_NAME_INVALID`, no `ALREADY_A_MEMBER`, no `NOT_A_MEMBER`, no
+  RS256.
 - No behavior of any kind that is not in the design doc.
 
 ---
@@ -2267,16 +3218,18 @@ would otherwise creep back in:
 Follows the design doc's Implementation Checklist; no forward
 dependencies.
 
-1. `CTGUserbaseError` — the 51-type map, bidirectional construction,
-   `lookup`, `data`.
-2. `CTG\Userbase\Interfaces` — the thirteen contracts, then every double
-   in `CTG\Userbase\Testing`. Build the doubles now; every case below is
-   written against them.
+1. `CTGUserbaseError` — the 53-type map, bidirectional construction,
+   `lookup`, `data`. `GROUP_NOT_FOUND` 6008 and `GROUP_ALREADY_EXISTS`
+   6009 appended; 6000–6007 unchanged.
+2. `CTG\Userbase\Interfaces` — the fourteen contracts, then every double
+   in `CTG\Userbase\Testing` plus `CTGFixedGrants`. Build the doubles
+   now; every case below is written against them.
 3. Validation rules — email normalization and rule, the password policy
    (length first, then all enabled composition requirements collected
    into one `PASSWORD_POLICY_VIOLATION`), TOTP code format, opaque token
-   format, scope allowlist, role name rule, permission string rule, the
-   two-sided status rule.
+   format, scope allowlist, role name rule, the group name rule (the
+   same rule), the required strict-boolean role scope flag, permission
+   string rule, the two-sided status rule.
 4. Hashing and encoding helpers — SHA-256 hex, `hash_equals`, base32,
    `bin2hex`, recovery-code `normalize`.
 5. `CTGJwtService` — eager key and algorithm validation, `issue`,
@@ -2285,22 +3238,40 @@ dependencies.
 6. `CTGTotpService` — `generateSecret`, `provisioningUri`, `verify`;
    validate against the RFC 6238 Appendix B vectors before going further.
 7. `CTGRecoveryCodeService`.
-8. `CTGPermissionService` — reserved roles and the eighteen reserved
-   permissions, `isRegistered`, `resolvePermissions`, `hasPermission`,
-   `mayGrant`, `mayDelegateRole`.
+8. `CTGPermissionService` — reserved roles (both unscoped) and the
+   twenty-two reserved permissions with `groups:*` appended last,
+   `isRegistered`, `resolvePermissions`, `effectiveRoles` with the
+   fail-closed unknown-group rule, `resolveGrants` with the
+   global-subsumes-scoped subtraction, `hasPermission` over
+   `permissions` alone, `hasPermissionInAnyForm`, `hasPermissionOver`,
+   `mayGrant` with its form parameter, `mayDelegateRole`, and
+   `mayDelegateGroup`.
 9. `CTGTokenLifecycle`.
 10. `CTGAuthOperations` — attempt delay policy, then `startSession` /
     `renewSession`, then the core flows in dependency order.
-11. `CTGAdminOperations` — registry CRUD with its cascades, then role
-    CRUD with the union check and `removeRoleFromAll`, then
-    `adminCreateUser` / `adminUpdateUser` with the Subset Rule, then
-    `adminDeleteUser`, `adminListUsers` / `adminGetUser`,
-    `bootstrapAdmin`.
+11. `CTGAdminOperations` — `_requireAnyForm` and `_requireOver` first,
+    because every target-ful operation below is written against them.
+    Then registry CRUD with its cascades; then role CRUD with the
+    required `scoped` flag, the per-form union check, and the
+    **two-sided** `removeRoleFromAll` cascade; then group CRUD with the
+    union check over `mayDelegateRole`, the `removeGroupFromAll`
+    cascade, and the two membership operations with the group as the
+    authorization target and the `user_id` carve-out; then
+    `adminCreateUser` / `adminUpdateUser` with the Subset Rule and the
+    `group_ids` rejection; then `adminDeleteUser`, the two filtered
+    listings `adminListUsers` / `listGroups`, `adminGetUser` /
+    `getGroup`, and `bootstrapAdmin`.
 12. `CTG\Userbase\Util` — `CTGSystemClock`, `CTGSystemRandom`,
     `CTGPasswordHasher`, `CTGSodiumSecretCipher`.
-13. `schema/mysql.sql` and the eight `CTGMysql*Storage` classes.
+13. `schema/mysql.sql` and the nine `CTGMysql*Storage` classes.
+    `CTGMysqlGroupStorage` and the three new `UserStorage` /
+    `GroupStorage` methods carry the whole of this amendment's SQL risk:
+    `listByGroups`'s `EXISTS` predicate, the junction reconciliation
+    behind `users.update(['group_ids' => …])`, the `group_ids` assembly
+    query and its ascending order, and the group-side
+    `removeRoleFromAll`'s LIKE-escape argument.
 14. Endpoint layer — `CTGUserbaseValidators`, `CTGUserbaseCookie`,
-    `CTGUserbaseHttp`, `CTGUserbaseEndpoint`, then the 25 endpoint
+    `CTGUserbaseHttp`, `CTGUserbaseEndpoint`, then the 28 endpoint
     scripts in table order.
 15. Conformance suite — every case in the design doc, against the
     doubles; then the staging suite against the container.
