@@ -73,7 +73,10 @@ Other targets: `make shell-web`, `make shell-db`, `make logs`,
 
 The CTG zero-dependency rule is suspended for exactly two packages,
 because the design doc mandates delegating both protocols:
-`firebase/php-jwt` (^6.10, RFC 7519) and `spomky-labs/otphp` (^11.3,
-RFC 6238/4226). Nothing else — in particular
+`firebase/php-jwt` (**^7.0**, RFC 7519) and `spomky-labs/otphp` (^11.3,
+RFC 6238/4226). The JWT pin was `^6.10` in the spec as first written;
+CVE-2025-45769 covers all of `<7.0.0`, so the range was withdrawn and the
+spec's Engine Bindings section is written against the installed 7.x
+source. Nothing else — in particular
 `paragonie/constant_time_encoding` arrives transitively via otphp and is
 deliberately not used; base32 is `Util\CTGBase32Codec`.

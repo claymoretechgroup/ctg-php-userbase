@@ -500,3 +500,132 @@ wiring template, and an empty file there would be indistinguishable from
 an unfinished one. `schema/mysql.sql` needs no marker: it is real content,
 lifted verbatim from the fenced block in the MySQL Schema section
 (148 lines, comments included).
+
+### The `firebase/php-jwt` pin is `^7.0` — ruling, and the 7.x binding it forced
+
+**The CVE.** `firebase/php-jwt` is covered by **CVE-2025-45769**
+(packagist advisory `PKSA-y2cr-5h3j-g3ys`, "php-jwt contains weak
+encryption"), affected range `<7.0.0`. Every version the spec's original
+`^6.10` could select is inside it, and composer 2.10 refuses to install a
+package under a published advisory.
+
+**The ruling** (coordinator, 2026-08-22): bump to `^7.0`. A credential
+library must not pin into a range fully covered by a published CVE. The
+advisory-ignore key added earlier in this same scaffold is **withdrawn**
+— `config.policy.advisories` is gone from `composer.json`, and the
+earlier entry above stands only as the record of a decision that has been
+superseded. The `repositories` path entry for `ctg/php-test` stays; it
+addresses an unrelated problem. Installed: **v7.1.0**. Composer now
+reports "No security vulnerability advisories found."
+
+**How the binding was rewritten.** Against the *installed* source under
+`vendor/firebase/php-jwt/src/`, and against a diff of the 6.11.1 and
+7.1.0 archives out of the container's composer cache — not against the
+README or the changelog prose. Four differences touch this library:
+
+| 7.x change | Where it lands | Binding |
+|---|---|---|
+| `validateHmacKeyLength` on **both** `sign` and `verify` (7.0) — HS256 needs ≥ 32 octets, else `DomainException('Provided key is too short')` | `issue` and `verify` | Nothing to change. The design doc's constructor step 3 already refuses a keyring secret under 32 octets, so both engine call sites are unreachable. Recorded because the eager check is now load-bearing twice: relax it and a typed `SIGNING_KEY_INVALID` at construction becomes an untyped `DomainException` at signing time. |
+| Numeric `iat`/`nbf`/`exp` validation inside `decode` (7.0), **before** the signature check | `verify` step 4 | Falls into the existing catch-all → `TOKEN_MALFORMED`. |
+| Numeric `nbf`/`iat`/`exp` validation inside `encode` (7.1) | `issue` step 4 | **New code.** `nbf` is not a reserved claim name, so `extra_claims: {nbf: "soon"}` reaches the engine. `issue` now wraps `encode` and maps `UnexpectedValueException` → `INVALID_ARGUMENT`. Without this an engine exception escapes untyped through a public method. |
+| `ExpiredException::getTimestamp()` (7.0); `#[\SensitiveParameter]` on key arguments (7.0) | — | Unused and unreachable, respectively harmless: the expiry branch cannot fire here, and the attribute redacts secrets from stack traces without changing a call shape. |
+
+**The clock hook survived, and was tightened anyway.** The brief
+anticipated that 7.x might have removed the static timestamp hook. It did
+not: `JWT::$leeway` and `JWT::$timestamp` are still public statics and
+`decode` still opens with
+`\is_null(static::$timestamp) ? \time() : static::$timestamp`. The spec
+previously set only `$leeway`, on the reasoning that a ten-year leeway
+makes every engine time comparison unreachable — which is true. It now
+sets **both**, pinning `$timestamp` to `$this->_clock->now()` and
+restoring both in a `finally`.
+
+**Why bother, given the leeway already suffices.** Because "this library
+never reads wall time" is stated absolutely — it is a release-gate grep —
+and under the leeway-only form that statement was true by arithmetic
+rather than by construction. A future engine version that changes what
+`$leeway` gates would silently reintroduce `time()` into a decision path;
+pinning the timestamp cannot be undone that way. The `finally` is not
+optional either way: these are process-global statics on a third-party
+class, and a `verify` that threw without restoring them would leave every
+later decode in the process running with a ten-year leeway and a frozen
+clock — including decodes belonging to some other library.
+
+**What the design doc can no longer satisfy literally.** One thing, and
+it is unobservable. `design-docs/userbase-design-doc.md` (not edited)
+says of verify step 5 that the payload is checked for **presence only**
+and that "no claim's format is re-validated here" — the argument being
+that step 4's signature check has already established the payload is
+exactly what this service signed. Under 7.x the engine re-validates the
+*types* of `iat`, `nbf` and `exp` inside `decode`, and does it **before**
+verifying the signature, so a token with a non-numeric `exp` raises
+`UnexpectedValueException` → `TOKEN_MALFORMED` instead of reaching the
+doc's step 8. It is a real ordering departure. It is also unreachable:
+`issue` cannot mint such a token (`iat`/`exp` are ints from the clock and
+a non-numeric `nbf` is now rejected at issue time), and forging one
+requires a keyring secret — which is the doc's own reason for not
+re-validating in the first place. Logged as JC-28, not worked around.
+
+Everything else in the doc's JWT section binds to 7.x unchanged: the
+eleven-step verify order, the single-element allowlist via
+`new Key($secret, 'HS256')`, `kid`-based rotation, `encode`'s fourth
+argument as the `kid` carrier, and the leeway rule applying to steps 8
+and 9 only.
+
+**Spec sites updated:** Pinned Dependencies table and prose; the printed
+`composer.json` block (version, plus the `repositories` entry the
+scaffold added, so the printed manifest and the shipped one agree);
+`CTGJWTService`'s `ENGINE_LEEWAY` comment; Engine Bindings → JWT
+(`issue` step 4, `verify` steps 4 and 5, and a new paragraph naming the
+version the section is written against); JC-11; new JC-28; Release Gates
+(a decode call site must save and restore both statics); Implementation
+Order step 5. `README.md`'s dependency paragraph. The design doc was not
+touched.
+
+### Found while rebinding: `ENGINE_LEEWAY` was too small, and the bug predates 7.x
+
+**Not a 7.x issue.** Verifying my own claims against the installed engine
+rather than asserting them, I ran the neutralization the spec depends on
+and it did not hold. This was equally wrong under 6.x; the rebind is only
+what surfaced it.
+
+**The bug.** `verify` step 4 sets `JWT::$leeway = self::ENGINE_LEEWAY`
+with the stated intent that "the engine's `exp`/`nbf`/`iat` comparisons
+can never fire", so that this service's ordered checks are the only ones
+that decide. `ENGINE_LEEWAY` was `315360000` — ten years. But the engine
+compares
+
+```php
+($timestamp - static::$leeway) >= $payload->exp          // expiry
+floor($payload->nbf) > ($timestamp + static::$leeway)    // not-yet-valid
+```
+
+so a ten-year leeway neutralizes those only for claims **within ten years
+of the clock**. Measured, with `JWT::$timestamp` pinned to `1755000000`:
+
+| Token | `ENGINE_LEEWAY = 315360000` | `ENGINE_LEEWAY = PHP_INT_MAX >> 1` |
+|---|---|---|
+| `exp = 100` (expired long ago) | `ExpiredException` **fired** | decoded; engine stayed out |
+| `nbf = 4000000000` (far future) | `BeforeValidException` **fired** | decoded; engine stayed out |
+
+**Why it matters.** Both exceptions land in step 4's catch-all and become
+`TOKEN_MALFORMED` (1000). The design doc requires `TOKEN_EXPIRED` (1007)
+at step 8 and `TOKEN_NOT_YET_VALID` (1008) at step 9. So the wrong error
+code is returned, and returned from the wrong step — a conformance
+failure, not a cosmetic one. It is reachable by the most natural fixture
+shape there is: a case that pins `exp` to a small literal, or `iat` to a
+far-future one, against a realistic fixed clock.
+
+**The fix.** `ENGINE_LEEWAY = PHP_INT_MAX >> 1`. Half of `PHP_INT_MAX`
+cannot be closed by any representable timestamp, and — checked, not
+assumed — `$timestamp ± (PHP_INT_MAX >> 1)` stays an `int` for any
+timestamp under 2^62 rather than overflowing to float, so the comparisons
+stay integer comparisons. `PHP_INT_MAX` itself would overflow on the
+`nbf` side; the shift is what avoids it.
+
+**Scope.** This is a correctness fix to a section I was already
+rewriting, so it is made rather than merely flagged; it changes one
+constant and the prose that justified the old value. It does not touch
+the doc's step order, the leeway *policy* value (`leeway_seconds`, which
+applies to steps 8 and 9 only and is untouched), or any error mapping.
+Recorded in the spec at the constant, at verify step 4, and in JC-11.

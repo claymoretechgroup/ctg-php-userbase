@@ -31,19 +31,10 @@
         "ext-mbstring": "*",
         "ext-pdo": "*",
         "ext-sodium": "*",
-        "firebase/php-jwt": "^6.10",
+        "firebase/php-jwt": "^7.0",
         "spomky-labs/otphp": "^11.3"
     },
     "require-dev": {
         "ctg/php-test": "^2.2"
-    },
-    "config": {
-        "policy": {
-            "advisories": {
-                "ignore-id": {
-                    "PKSA-y2cr-5h3j-g3ys": "CVE-2025-45769: affects every 6.x; the spec pins firebase/php-jwt ^6.10. Bumping to ^7.0 is a spec change, not a scaffold decision - see DECISIONS-08-22-26.md"
-                }
-            }
-        }
     }
 }

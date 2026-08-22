@@ -337,9 +337,18 @@ class CTGJWTService
     // The value `JWT::$leeway` is set to for the duration of a decode
     // call, so the engine's own exp/nbf/iat comparisons can never fire
     // and this service's ordered checks are the only ones that decide.
+    // `JWT::$timestamp` is pinned to the injected clock across the same
+    // call, so the engine never reads wall time either; both are saved
+    // and restored in a finally. See Engine Bindings → JWT.
     // NOTE: not a policy value — the configured leeway_seconds is what
     //       steps 8 and 9 of verify() apply.
-    public const ENGINE_LEEWAY = 315360000;   // 10 years, in seconds
+    // NOTE: this was 315360000 (ten years) and that was too small — the
+    //       engine compares `$timestamp - $leeway >= exp`, so any token
+    //       more than the leeway out of range still fired. Half of
+    //       PHP_INT_MAX cannot be exceeded by any representable
+    //       timestamp, and `$timestamp ± ENGINE_LEEWAY` stays an int
+    //       (no float overflow) for every timestamp under 2^62.
+    public const ENGINE_LEEWAY = PHP_INT_MAX >> 1;
 
     // CONSTRUCTOR :: ARRAY -> $this
     // Consumes: algorithm, keyring, active_key_id, issuer, audience,
@@ -1177,7 +1186,7 @@ HOTP/TOTP algorithm"; Adaptation Notes).
 
 | Dependency | Constraint | Why | Design-doc authority |
 |-----------|-----------|-----|----------------------|
-| `firebase/php-jwt` | `^6.10` | RFC 7519 signing/verification | Adaptation Notes → JWT engine |
+| `firebase/php-jwt` | `^7.0` | RFC 7519 signing/verification | Adaptation Notes → JWT engine |
 | `spomky-labs/otphp` | `^11.3` | RFC 6238/4226 code derivation | Adaptation Notes → TOTP engine |
 | `ext-sodium` | bundled | `SecretCipher` AEAD | Adaptation Notes → Storage (the cipher is a contract) |
 | `ext-json`, `ext-mbstring`, `ext-pdo` | bundled | envelopes, code-point counting, storage | — |
@@ -1199,6 +1208,16 @@ method that declared it. It is a breaking major — the namespace,
 and `run()`'s owner all moved — and `^2.0` excludes 1.x deliberately:
 there is no shim and no alias, so nothing in this spec is written
 against both.
+
+`firebase/php-jwt` is pinned at `^7.0`, installed at **7.1.0**. It was
+originally `^6.10`, and the range was withdrawn: **CVE-2025-45769**
+(advisory `PKSA-y2cr-5h3j-g3ys`, "php-jwt contains weak encryption") has
+an affected range of `<7.0.0`, so every version `^6.10` could select was
+covered by a published advisory. A credential library does not pin into
+such a range, and composer 2.10 refuses to install it. `^7.0` is a
+breaking major for this spec in one respect only — see
+[Engine Bindings → JWT](#jwt--firebasephp-jwt) for the three 7.x
+behaviors the binding now accounts for, and JC-28.
 
 **Nothing else.** No PSR interfaces, no UUID package, no mail library, no
 framework, and **no base32 package** — including
@@ -1223,6 +1242,13 @@ Package name follows the sibling convention (`ctg/php-db`,
     "description": "JWT access tokens, rotating refresh tokens, TOTP MFA, and permission-based authorization",
     "type": "library",
     "license": "MIT",
+    "repositories": [
+        {
+            "type": "path",
+            "url": "lib/ctg-php-test",
+            "options": { "symlink": true }
+        }
+    ],
     "autoload": {
         "psr-4": {
             "CTG\\Userbase\\": "src/",
@@ -1241,7 +1267,7 @@ Package name follows the sibling convention (`ctg/php-db`,
         "ext-mbstring": "*",
         "ext-pdo": "*",
         "ext-sodium": "*",
-        "firebase/php-jwt": "^6.10",
+        "firebase/php-jwt": "^7.0",
         "spomky-labs/otphp": "^11.3"
     },
     "require-dev": {
@@ -1266,6 +1292,15 @@ into an application does not put a test framework on its autoloader.
 `CTG\Userbase\Testing` is **not** dev-only and stays in `autoload` — the
 doubles ship, because a downstream package binding these ports writes
 its own cases against them.
+
+The **`repositories`** entry is what makes `require-dev`'s
+`ctg/php-test` resolvable: no `ctg/*` package is published to Packagist,
+so a `path` repository pointing at the vendored copy is the only way the
+constraint can be satisfied. It is needed for `ctg/php-test` alone —
+`ctg/php-db` and `ctg/php-api-server` are not `require`d at all, they are
+reached by PSR-4 into `lib/`. The `autoload-dev` mapping is kept even
+though the path package supplies its own: the two agree, and the map is
+what the spec reads as the authority on where `CTG\Test\` lives.
 
 Sibling CTG libraries are vendored under `lib/` and mapped by PSR-4, the
 same arrangement `ctg-php-db` and `ctg-php-api-server` already use for
@@ -1858,6 +1893,18 @@ ignore and independently re-check, any engine-side issuer/audience/expiry
 validation that cannot be configured to match this document's ordering
 and leeway" (Adaptation Notes → JWT engine).
 
+Everything below is written against **firebase/php-jwt 7.x**, read from
+the installed 7.1.0 source rather than from its README. Four changes
+between 6.11.1 and 7.1.0 touch this binding — the HMAC key-length floor
+enforced on both `sign` and `verify`, numeric validation of `iat`/`nbf`/
+`exp` on both `decode` (7.0) and `encode` (7.1), `ExpiredException`
+carrying its evaluation timestamp, and `#[\SensitiveParameter]` on the
+key arguments. Each is bound where it lands. What did **not** change is
+the part this binding depends on most: `JWT::$leeway` and
+`JWT::$timestamp` are still public statics and `decode` still reads them,
+so the doc's "ignore and independently re-check" instruction is carried
+out the same way it was under 6.x.
+
 `issue`:
 
 0. Every key in `self::GRANT_KEYS` must be present in `$grants` —
@@ -1883,7 +1930,40 @@ and leeway" (Adaptation Notes → JWT engine).
    arriving back as an object would fail every `in_array` against it —
    silently, and only for the users whose lists happened to be filtered.
 4. `\Firebase\JWT\JWT::encode($payload, $secret, 'HS256', $activeKeyId)`
-   — the fourth argument is what puts `kid` in the header.
+   — the fourth argument is what puts `kid` in the header. The signature
+   is `encode(array $payload, $key, string $alg, ?string $keyId = null,
+   ?array $head = null): string`, unchanged from 6.x apart from a
+   `#[\SensitiveParameter]` attribute on `$key` (which redacts the secret
+   from stack traces and changes no call shape).
+   Two 7.x behaviors reach this call:
+   - **The HMAC key floor.** `sign()` now calls `validateHmacKeyLength`,
+     which reads the digest width out of the algorithm name
+     (`(int) str_replace('SHA', '', $algorithm)`) and throws
+     `DomainException('Provided key is too short')` when
+     `strlen($key) * 8` is under it — 256 bits, i.e. **32 octets**, for
+     HS256. `verify()` calls the same helper, so the floor applies on
+     decode as well as on signing. This is the same floor the design doc
+     already imposes eagerly (construction step 3;
+     [Configuration Map](#configuration-map) — "each secret ≥ 32
+     octets"), and because every keyring secret passes that check before
+     the service exists, both engine-side call sites are
+     **unreachable through this service's public surface**. It is stated
+     because the eager check is now load-bearing in a second way: relax it
+     and the failure stops being a typed `SIGNING_KEY_INVALID` at
+     construction and becomes an untyped engine `DomainException` out of
+     `issue`, at signing time, with a generic message.
+   - **Numeric `nbf`/`iat`/`exp` on encode** (new in 7.1.0):
+     `UnexpectedValueException('Payload nbf must be a number')` and its
+     two siblings, thrown before anything is signed. `iat` and `exp` are
+     built here from the clock and are always `int`. **`nbf` is not a
+     reserved claim name**, so `extra_claims: { nbf: "soon" }` reaches
+     the engine and throws. `issue` therefore wraps the `encode` call and
+     maps `UnexpectedValueException` to `INVALID_ARGUMENT` — a caller
+     error about the claims it supplied, which is what the doc's
+     `extra_claims` contract already calls that class of failure. No
+     other engine exception is caught here: the eager constructor checks
+     make the rest unreachable, and an unreachable one escaping untyped
+     is the correct loud failure. See JC-28.
 5. Return `['token' => …, 'claims' => $payload]`.
 
 `verify`:
@@ -1897,19 +1977,86 @@ and leeway" (Adaptation Notes → JWT engine).
    `alg: none` and RS256-confusion die here.
 3. `$header['kid'] ?? null` absent or not a keyring key →
    `TOKEN_KEY_UNKNOWN`.
-4. Set `JWT::$leeway = self::ENGINE_LEEWAY` (a value large enough that
-   the engine's `exp`/`nbf`/`iat` comparisons can never fire), call
-   `JWT::decode($token, new Key($secret, 'HS256'))`, then restore the
-   previous `JWT::$leeway` in a `finally`. `Key`'s single algorithm is
-   the "single-element algorithm allowlist" the doc and Release Gate 3
+4. Save `JWT::$leeway` and `JWT::$timestamp`, set
+   `JWT::$leeway = self::ENGINE_LEEWAY` (large enough that the engine's
+   `exp`/`nbf`/`iat` comparisons can never fire — see the warning below,
+   because the obvious values are **not** large enough) and
+   `JWT::$timestamp = $this->_clock->now()`, call
+   `JWT::decode($token, new Key($secret, 'HS256'))`, and restore **both**
+   statics in a `finally`. `Key`'s single algorithm is the
+   "single-element algorithm allowlist" the doc and Release Gate 3
    require. `SignatureInvalidException` → `TOKEN_SIGNATURE_INVALID`;
    any other engine throwable → `TOKEN_MALFORMED`.
+
+   **`ENGINE_LEEWAY` must be enormous, not merely generous.** The engine
+   compares `($timestamp - static::$leeway) >= $payload->exp` and
+   `floor($payload->nbf) > ($timestamp + static::$leeway)`. A leeway of
+   ten years neutralizes those only for tokens whose `exp`/`nbf` is
+   within ten years of the pinned timestamp; a token expired *longer ago*
+   than the leeway still throws `ExpiredException` inside `decode`, and a
+   token dated further ahead than the leeway still throws
+   `BeforeValidException`. Both then land in the catch-all as
+   `TOKEN_MALFORMED`, where the doc requires `TOKEN_EXPIRED` (step 8) and
+   `TOKEN_NOT_YET_VALID` (step 9). This is not hypothetical for the
+   conformance suite: a case that pins `exp` to a small literal, or `iat`
+   to a far-future one, against a realistic fixed clock is exactly the
+   shape that trips it. `PHP_INT_MAX >> 1` is the value because no
+   representable timestamp can close the gap, and because
+   `$timestamp ± (PHP_INT_MAX >> 1)` stays an integer rather than
+   overflowing to float for any timestamp under 2^62.
+
+   Both statics are public and both survive 7.x unchanged
+   (`JWT::$leeway`, `JWT::$timestamp`, read at the top of `decode` as
+   `\is_null(static::$timestamp) ? \time() : static::$timestamp`), so
+   there is no new mechanism to bind and no alternative to fall back to.
+   Pinning `$timestamp` is **belt to `$leeway`'s braces**: the wide
+   leeway already makes every engine-side time comparison unreachable,
+   and pinning the timestamp additionally makes the statement "no wall
+   clock decides anything in this library" literally true of the engine's
+   internals rather than true only by arithmetic. Restoring both is not
+   optional — they are process-global mutable state on a third-party
+   class, and a `verify` that threw without restoring would leave every
+   later decode in the process, including another library's, running with
+   a ten-year leeway and a frozen clock.
+
+   `Key`'s constructor is unchanged in 7.x —
+   `new Key($keyMaterial, $algorithm)`, throwing `TypeError` for
+   non-string/non-OpenSSL material and `InvalidArgumentException` for
+   empty material or algorithm. The engine's `$supported_algs` grew a
+   `PS256` entry in 7.1.0; step 2 above is what keeps the engine's
+   supported set from ever being this service's accepted set.
+
+   **What 7.x decides before the signature check.** `decode` now
+   rejects a non-numeric `iat`, `nbf`, or `exp` with
+   `UnexpectedValueException` — and it does so *after* decoding the
+   payload but *before* verifying the signature. Under the catch-all
+   above that becomes `TOKEN_MALFORMED`, which is the right error for
+   it. It is nonetheless a literal departure from the design doc's
+   step 5, which says the payload's claims are checked for **presence
+   only** and that "no claim's format is re-validated here". The
+   departure is confined to the three time claims, it can only be
+   triggered by a token this service signed (the doc's own step-5
+   argument: reaching the payload check requires a keyring secret), and
+   `issue` cannot produce such a token — `iat` and `exp` are ints and
+   `nbf` is rejected at issue time. So the state is unreachable in
+   practice and the ordering difference is unobservable. Recorded as
+   JC-28 rather than left to be discovered.
+
+   `ExpiredException` gained `getTimestamp()` in 7.0, returning the
+   timestamp the expiry was judged against. This service never sees the
+   exception — with `ENGINE_LEEWAY` at half of `PHP_INT_MAX` the engine's
+   expiry branch is unreachable, and `TOKEN_EXPIRED` is decided at step 8
+   against the injected clock — but the accessor is a useful confirmation
+   when auditing the binding by hand: under a pinned `JWT::$timestamp` it
+   returns the injected clock's value, which is the direct evidence that
+   the engine is not reading wall time.
 5. Convert the returned `stdClass` to a nested array with
    `json_decode(json_encode($decoded), true)` and check the presence of
    all **ten** reserved claims — `permissions`, `scoped_permissions`,
    and `group_ids` among them — with `array_key_exists`, →
    `TOKEN_CLAIM_MISSING`. Presence only; no format re-validation
-   (verify, step 5). An empty list **is** present: `[]` passes and only
+   (verify, step 5) — with the one 7.x caveat recorded at step 4, which
+   `issue` cannot produce. An empty list **is** present: `[]` passes and only
    an absent key fails, which is why the check is `array_key_exists`
    and never `isset` (which is false for `null`) or `!empty`.
 6.–10. Issuer, audience (scalar or list membership), `exp + leeway`,
@@ -3782,7 +3929,7 @@ and left one case standing.
 | **JC-8** | `$data` is the PHP property; `details` is the envelope key | CTG error convention names the payload `data`; the doc names the wire field `details`. `toHTTPError` renames at the boundary. | Error Structure; CTG code style |
 | **JC-9** | `status` is `VARCHAR`, not `ENUM`; no foreign keys | An unrecognized stored status must be readable and must not be rewritten; a mid-cascade `adminDeleteUser` failure must leave a stripped-but-present account. Both states are unrepresentable under `ENUM` / `ON DELETE` constraints. | Status Values; Administration — Users (cascade-before-delete case) |
 | **JC-10** | Timestamps are `int` everywhere — never `DateTimeImmutable` | "A `timestamp` is an integer count of seconds since the Unix epoch." | Data Shapes |
-| **JC-11** | `JWT::$leeway` is set wide and restored, and time checks are re-done here | php-jwt validates `exp`/`iat` inside `decode`, ahead of the issuer and audience checks the doc orders before them; the engine offers no switch. | Adaptation Notes → JWT engine |
+| **JC-11** | `JWT::$leeway` is set to `PHP_INT_MAX >> 1` **and `JWT::$timestamp` is pinned to the injected clock**, both restored in a `finally`, and the time checks are re-done here | php-jwt validates `exp`/`iat` inside `decode`, ahead of the issuer and audience checks the doc orders before them; the engine offers no switch. The leeway must exceed any representable distance between the clock and a claim, not merely a generous interval — at ten years the engine still fired on tokens more than ten years out of range and returned `TOKEN_MALFORMED` where the doc requires `TOKEN_EXPIRED` / `TOKEN_NOT_YET_VALID`. Pinning the timestamp additionally keeps the engine off the wall clock, which is a rule this library states absolutely. Both statics survive 7.x unchanged. | Adaptation Notes → JWT engine; Randomness and Time |
 | **JC-12** | ~~The failure envelope is emitted directly rather than through `CTGResponse`~~ — **removed; superseded by JC-24** | `ctg-php-api-server` 1.1.0 removed the direct emission; 2.0.0 moved the map-shaped envelope onto a thrown `CTGServerError` and left one shape behind. What survives is recorded as JC-24, not here. | Endpoint Layer → Request and Response Shapes |
 | **JC-13** | ~~`CTGUserbaseEndpoint::_getContentType()` override enforces JSON-only~~ — **removed; the subclass itself is gone under 2.0** | 1.1.0's `acceptedContentTypes` key removed the override; 2.0.0 moved that key to the server and left `CTGEndpoint::init()` argumentless, so there is no endpoint config for a subclass to intercept and no `CTGUserbaseEndpoint` at all. The forcing moved to `CTGUserbaseHTTP::buildServerConfig()`. See [JSON-only bodies](#json-only-bodies) and JC-26. | Request and Response Shapes |
 | **JC-14** | Storage-generated `CHAR(32)` random-hex ids | The `insert` contracts return the id, so generation is storage-private. Unguessable ids also matter for `/me/session?id=`. Release Gate 1's grep-for-randomness rule is satisfied because storage classes are substitutable contracts. | UserStorage / RefreshTokenStorage `insert`; Release Gates 1 |
@@ -3797,6 +3944,7 @@ and left one case standing.
 | **JC-24** | The plain-string 401 envelope is a returned `CTGResponse::initRaw()`; every other failure is a thrown `CTGServerError` | `CTGServerError::toResult()` returns an `array` and the lifecycle passes it as the whole `result`, so a thrown error can only ever put a **map** in `result`. The design doc's authorization envelope is a plain string in that field. Where the failure arises in the verifier the lifecycle's own step-6 401 produces it; where it arises in an operation on a **public** method — `refresh`, whose credential is the cookie — nothing else can, so `initRaw` stays for exactly that. `failure()` dispatches on the shape so no producer has to. | Request and Response Shapes; Error-to-HTTP Mapping |
 | **JC-25** | Producers are static methods on per-URL classes, not named functions | api-server 2.0's recommended layout writes producers as named functions loaded through composer's `files` entry. Forty-one of those would be global-namespace surface for a library meant to be embedded, and namespacing them would still need a `files` entry because PSR-4 cannot autoload a function. Static methods on 28 classes in the existing `CTG\Userbase\Endpoints` namespace autoload for free, group by path the way the entry-point files do, and match the two all-static classes (`CTGUserbaseCookie`, `CTGUserbaseValidators`) that namespace already holds. `compose()` takes values and never paths, so the layout is entirely ours to choose. | — (packaging); api-server README → Recommended Layout |
 | **JC-26** | Shared server configuration is built once by `CTGUserbaseHTTP::buildServerConfig()`; `CTGUserbaseEndpoint` is deleted | 2.0 moved `cors`, `max_body_size`, `expose_error_details`, `acceptedContentTypes` and `onAuth` onto the server and left `CTGEndpoint::init()` argumentless, so the 1.1 subclass has nothing to intercept. One factory keeps the three values this library owns out of all 28 entry-point files, which is what the subclass was for. Verb-first and acronym-uppercase per the CTG naming rule. | Request and Response Shapes; CTG code style |
+| **JC-28** | `firebase/php-jwt` is pinned `^7.0`, and 7.x decides three things 6.x did not | CVE-2025-45769 covers all of `<7.0.0`, so the original `^6.10` pin was a published-advisory range and composer 2.10 refuses it. 7.x then enforces a 32-octet HMAC key floor (the doc's own construction rule, so unreachable here), rejects a non-numeric `nbf` supplied through `extra_claims` at `encode` (mapped to `INVALID_ARGUMENT`), and rejects a non-numeric `iat`/`nbf`/`exp` inside `decode` **before** the signature check — the one literal departure from the doc's presence-only step 5, unreachable because `issue` cannot produce such a token and reaching the payload requires a keyring secret. | Jwt → constructor step 3, verify step 5; Adaptation Notes → JWT engine |
 | **JC-27** | The auth scope is a property of the **path**, expressed as the entry point's choice of verifier | A 2.0 server has exactly one `onAuth`, and this library needs two token scopes. It gets them for free: `mfa_pending` is accepted at `/auth/mfa/verify` and nowhere else, that path binds one method, and each path is its own server — so `buildServerConfig($deployment, 'mfa_pending')` in that one entry point is the whole mechanism. No handler or operation performs a scope check, which keeps every wrong-scope token indistinguishable from a missing one at the gate, as the doc requires. | Endpoint Layer → Authorization; Token scopes |
 | **JC-23** | `group_ids`'s ascending-by-id order is **not** a spec decision — the design doc mandates it. The only latitude taken is *how*: `ORDER BY group_id ASC` on the assembly query rather than a `position` column on the junction | The doc's set rule states membership is a set rendered "ascending by id, duplicates removed", and pins the case `resolveGrants(["reader"], [5, 1])` → `[1, 5]`. So enrolment order is not a thing this binding gives up; it is a thing the doc does not have. What is genuinely open is where the ordering comes from, and a `position` column is refused: it would store an order nothing reads, need maintaining on every membership write, and make two rows disagree with the canonical form `resolveGrants` produces anyway. `ORDER BY group_id ASC` produces the canonical order at the source, so no layer above storage ever sees another one. `CTGMemoryUserStorage` sorts identically, so the two bindings cannot disagree. | `resolveGrants` → The set rule; `effectiveRoles` (group order determines role order) |
 
@@ -3956,8 +4104,11 @@ The rest are unchanged, in particular: grep for `time()`,
 `random_bytes`, `random_int`, and `mt_rand` and expect hits only inside
 `CTG\Userbase\Util` and `CTG\Userbase\Storage`; grep for `===` on secret
 material and expect `hash_equals` instead; confirm
-`new Key(…, 'HS256')` at every decode call site; and confirm no service
-constructs a `Util` class rather than receiving one.
+`new Key(…, 'HS256')` at every decode call site; confirm every decode call
+site saves **and restores in a `finally`** both `JWT::$leeway` and
+`JWT::$timestamp`, and that `JWT::$timestamp` is assigned from the
+injected clock and never left set; and confirm no service constructs a
+`Util` class rather than receiving one.
 
 ---
 
@@ -4019,9 +4170,11 @@ dependencies.
    `bin2hex`, recovery-code `normalize`; and `Util\CTGBase32Codec`,
    built here rather than at step 12 because step 6 is bound against it.
    Validate it against the RFC 4648 §10 vectors before going further.
-5. `CTGJWTService` — eager key and algorithm validation, `issue`,
-   `verify` with the ten ordered checks, `activeKeyId`; php-jwt wired
-   with a single-element allowlist.
+5. `CTGJWTService` — eager key and algorithm validation (the 32-octet
+   keyring-secret floor included, which 7.x also enforces at signing
+   time), `issue`, `verify` with the ten ordered checks, `activeKeyId`;
+   php-jwt 7.x wired with a single-element allowlist, `JWT::$leeway` and
+   `JWT::$timestamp` set and restored around every decode.
 6. `CTGTOTPService` — `generateSecret`, `provisioningURI`, `verify`;
    validate against the RFC 6238 Appendix B vectors before going further.
 7. `CTGRecoveryCodeService`.
