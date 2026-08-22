@@ -129,7 +129,7 @@ $pipelines[] = CTGTest::init('redeem(user, code) for an unused code — marks it
             ];
         })
     ->assert('the record comes back', fn(CTGTestState $state) => $state->getSubject()['record'], CTGTestPredicates::isType('array'))
-    ->assert('it is the record for the redeemed code', fn(CTGTestState $state) => $state->getSubject()['record']['code_hash'], CTGTestPredicates::equals($state->getSubject()['generated']['hashes'][0]))
+    ->assert('it is the record for the redeemed code', fn(CTGTestState $state) => $state->getSubject()['record']['code_hash'] === $state->getSubject()['generated']['hashes'][0], CTGTestPredicates::isTrue())
     ->assert('the code is now marked used, at the clock', fn(CTGTestState $state) => $state->getSubject()['built']['storage']->findByHash('u1', $state->getSubject()['generated']['hashes'][0])['used_at'], CTGTestPredicates::equals(5000))
     ->assert('the other nine remain unused', fn(CTGTestState $state) => $state->getSubject()['built']['storage']->countUnused('u1'), CTGTestPredicates::equals(9))
     ->assert('a formatting variant of the same code redeems the same record', function (CTGTestState $state) use ($rcBuild) {
