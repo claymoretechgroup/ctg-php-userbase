@@ -937,3 +937,221 @@ an off-by-one cannot pass:
 | `iat > now + leeway` | 969 | 970 |
 | refresh `expires_at <= now` | `now + refresh_ttl` | `now + refresh_ttl - 1` |
 | one-time `expires_at <= now` | 2800 | 2799 |
+
+### Batch 2 runs on a shared fixture class, not per-file closures
+
+**Context.** Batch 1's files each declared their own construction
+closures, because each exercised one service with three or four
+bindings. Every Auth Flows case needs the *whole* world — fourteen
+ports, five services and a `CTGAuthOps` over one shared configuration
+map — which is ~60 lines of construction per file.
+
+**Choice.** `tests/CTGUserbaseFixture.php`, a `final class
+CTG\Userbase\Tests\CTGUserbaseFixture` of static helpers, required
+explicitly by each batch-2 file (`require_once __DIR__ . '/...'`) and
+aliased `Fixture`. It is not globbed by `tests/run.php`, whose pattern is
+`*Test.php`. It carries `world()` (the bound world plus the config map),
+`userRecord()`/`mfaUserRecord()`, `actor()`/`actorWithout()`,
+`type()`/`error()`/`result()`, `events()`/`eventNames()`, the RFC 4226
+code derivation, `adminOps()` and `http()`.
+
+**Why.** Duplicating construction fourteen times is fourteen chances to
+omit one binding and get a pipeline that passes for the wrong reason —
+exactly the failure `CTGFixedGrants` exists to prevent one level down.
+Batch 1's per-file closures stay as they are; nothing was retrofitted.
+
+**Nothing in the fixture is called at file scope by a test file.** Every
+`world()` build happens inside a stage or assert closure, so a service
+class that does not exist yet produces one red pipeline rather than a
+whole-file abort — the property batch 1 established and this batch had to
+preserve across a shared constructor.
+
+### The scripted random stream is digests of a counter, not a repeated byte
+
+Batch 1 scripted `str_repeat("\xAA", n)` because each file drew a handful
+of octets and asserted the exact token. A single shared `random` binding
+across a whole flow draws for the jti, the opaque tokens, the recovery
+codes and the TOTP secret in one run, and a repeated byte would make
+every one of them **identical** — a case asserting "the successor is a
+different token" would pass or fail for reasons having nothing to do with
+the implementation. The stream is
+`hash('sha256', 'ctg-userbase-fixture:' . $i, true)` concatenated, which
+is distinct per draw and fixed across runs. No batch-2 case asserts an
+exact token literal; they assert relationships (this plaintext hashes to
+that record), which is what the flows actually promise.
+
+### The MFA-enabled user is seeded with the RFC 6238 secret through the identity cipher
+
+`CTGIdentityCipher` makes `totp_secret_enc` **be** the base32 secret, so
+`Fixture::mfaUserRecord()` seeds
+`GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ` directly and every case can derive
+the correct code for any step with `Fixture::totpCode()`. The alternative
+— enrolling through `setupMFA`/`confirmMFA` in every MFA case — would
+make eleven MFA Verify pipelines depend on two flows they are not about.
+`CTGMFASetupTest` does enrol through the flows, because there the
+enrolment *is* the case, and it derives its codes from the secret
+`setupMFA` returned rather than from a fixture literal.
+
+### Password Policy: one pipeline per case, three flows inside it
+
+The doc's Password Policy section opens with a standing instruction —
+"Run each case against `register`, `changePassword`, and
+`resetPassword`; all three must produce the identical error for the
+identical input". Each pipeline therefore runs its candidate through all
+three flows and asserts on the **set** of outcomes
+(`array_unique` over the three types) before asserting each one. A policy
+implemented in `register` and forgotten in `resetPassword` fails at the
+comparison, which is where the doc puts the requirement — three separate
+pipelines per case would each pass and the divergence would go unseen.
+
+### Doc conflict: the attempt delay throttles the MFA five-failures case
+
+**Context.** The Attempt Delay policy applies to `verifyMFA`, keyed by
+`claims.sub`, with three free failures. MFA Verify's case "five wrong
+codes — the fifth is rejected with `MFA_ATTEMPTS_EXCEEDED`" needs five
+*evaluated* submissions against one challenge token. The fourth would be
+`TOO_MANY_ATTEMPTS` and would never reach `recordJTIFailure`, so as
+literally written the two cases cannot both hold in one run.
+
+**Choice.** The five-wrong-codes pipeline advances the fixed clock by
+`attempt_retry_delay` between submissions, so each is evaluated and the
+JTI counter really does reach `mfa_max_failures`. Same for the
+Attempt Delay section's own `verifyMFA` case, which stays at one clock
+value and asserts the throttle instead.
+
+**Why.** Both policies are real and both are stated; the conflict is only
+in the implicit "five submissions in a row at one instant". Advancing the
+clock is the only way to observe the JTI cap at all, and it changes
+nothing the case is about. **Flagged for the doc owner:** the MFA Verify
+case would read more precisely as "five wrong codes, each outside the
+attempt delay window".
+
+### `forgotPassword`'s throttle is only ever inherited
+
+`forgotPassword` applies `checkAttempt(email)` but its steps never
+`login_attempts.record(...)` a failure — there is no failure for it to
+record, since it has no credential to be wrong about. So the doc's case
+"`verifyMFA` and `forgotPassword` apply the identical policy, keyed by
+user id and normalized email respectively" is only reachable through
+failures some *other* email-keyed flow put on the record. The pipeline
+binds it that way: three failed logins, then a throttled
+`forgotPassword`, submitted as `' USER@Example.com '` so the
+normalization is part of what is asserted. Noted rather than treated as a
+gap — the behavior is right, the case just cannot stand alone.
+
+### Two cases reach outside the Auth Flows class, because the doc states them here
+
+- **`bootstrapAdmin` applies the policy under the fixed identifier
+  `"bootstrap"`** is stated in Attempt Delay but is a `CTGAdminOps`
+  operation. Bound here, through `Fixture::adminOps($world)`, which
+  builds `CTGAdminOps` over the same shared config plus the
+  `auth_operations` binding.
+- **"The 401 response for a reuse rejection contains no `details` field
+  in either `expose_error_details` setting"** is stated in Refresh and
+  Logout but is the endpoint layer's `toHTTPError`. Bound here, through
+  `Fixture::http($world, $expose)`.
+
+Both are one pipeline each and neither anticipates the batches that own
+those classes: the administration and endpoint sections have their own
+cases and these do not duplicate them.
+
+### "The credential is never examined" is bound the way the doc states it
+
+Three cases say a credential was not looked at — the throttled login, the
+throttled `bootstrapAdmin`, and `disableMFA` rejecting on
+`TOTP_NOT_ENABLED` before the password. None of them is directly
+observable, so each is bound through the counting hasher and through the
+outcome:
+
+- the throttled fourth login submits the **correct** password and is
+  still `TOO_MANY_ATTEMPTS`, and `verifyCalls()` is unchanged across it;
+- the throttled fourth `bootstrapAdmin` submits the **correct** secret
+  and is still `TOO_MANY_ATTEMPTS`, with no user inserted. The secret
+  comparison is `hash_equals` inside the operation and is not routed
+  through any double, so "was never compared" is asserted as "buying
+  nothing", which is the observable half;
+- `disableMFA` on a non-MFA account asserts `verifyCalls() === 0`.
+
+### "Exactly one storage read in the catch path" is bound as a delta
+
+The doc's provenance case counts storage calls "across the reuse
+rejection". The pipeline snapshots `users->calls('findById')`,
+`refresh_tokens->calls('findByHash')` and
+`refresh_tokens->calls('findById')` **after** the setup rotation and
+**before** the replay, then asserts the deltas: exactly 1, exactly 1, and
+exactly 0. The middle one is the rotation's own lookup, which the catch
+frame is not responsible for; the last is what fails an implementation
+that re-reads the presented token to find its owner.
+
+### The `confirmMFA`-twice case, bound at the flow level as batch 1 asked
+
+Batch 1 bound "the first code set no longer redeems; only the second
+does" at storage level (two `replaceAllForUser` calls) and recorded that
+the flow-level half belonged to the batch owning `confirmMFA`. It is now
+`CTGMFASetupTest`'s last pipeline: enrol, disable with a TOTP code,
+enrol again, then **redeem through `disableMFA`** — a first-set code is
+`RECOVERY_CODE_INVALID` and a second-set code succeeds. `disableMFA` was
+chosen as the redeeming flow over `verifyMFA` because it needs no login
+round trip and no challenge token, so the case fails for exactly one
+reason.
+
+### The clock is advanced one period between a confirm and a later TOTP submission
+
+`confirmMFA` writes `totp_last_step`, so a TOTP code submitted at the
+same clock value in the *next* operation is a replay and would be
+`TOTP_CODE_REPLAYED`. Every `CTGMFASetupTest` pipeline that confirms and
+then disables advances the clock by `totp_period`. The replay rule has
+its own cases (batch 1's TOTP window file, and the `resetPassword`
+replayed-code case here); it is not what these pipelines are about.
+
+### Profile: "neither operation accepts a `user_id`" is bound as an outcome
+
+The doc's case is a statement about the input surface, and the spec's
+signatures carry no such key — so there is no error type to assert and no
+rejection the doc promises. The pipeline submits `user_id: 'u2'` to both
+operations with two users seeded and asserts the **consequences**: no
+read ever returned `u2`'s profile, `u2`'s name is untouched, and `u2`
+never appears in `modifiedIds()`. Whether a conforming implementation
+ignores the key or rejects it with `INVALID_ARGUMENT` is deliberately
+left open; both pass, and both are safe.
+
+### `resetPassword` resets the attempt counter — stated twice, bound twice
+
+The case appears in both Attempt Delay and Password Forgot and Reset. It
+gets a pipeline in each, because the rule is one case per doc bullet and
+the two sections set it up differently (the Attempt Delay one goes
+through twenty failures and a second factor; the reset one through three
+failures and a plain non-MFA reset).
+
+### `wrongCode()` is window-aware
+
+A fixed literal like `'000000'` can be the correct code for some step by
+coincidence, and the accepting window is four steps wide (`n-2` through
+`n+1` under `totp_window: 1` plus the replay rule's reach). The fixture's
+`wrongCode(?int $now)` derives the codes for all four reachable steps and
+returns the first six-digit repdigit that is none of them, so a wrong
+code is wrong by construction rather than by luck.
+
+### Boundaries pinned to the second, in both directions (batch 2)
+
+Continuing batch 1's table, for the boundaries this batch reaches:
+
+| Rule | Rejects at | Passes at |
+|------|-----------|-----------|
+| reset token `expires_at <= now` | `now + 1800` | `now + 1799` |
+| revert token `expires_at <= now` | `now + 604800` | `now + 604799` |
+| mfa challenge `now > exp + leeway` | `now + 331` | `now + 330` |
+| attempt delay `now - last < retry_delay` | `T + 899` | `T + 900` |
+
+### Final state of the batch
+
+14 files, 157 pipelines, added to batch 1's 12 files and 141 pipelines:
+**26 files, 298 pipelines, 0 aborted** under `cd staging && make test`.
+24 pipelines green (batch 1's doubles and the TOTP fixture self-check);
+every other pipeline is red for the one legitimate reason — the error on
+a red result is `Class "…" not found` for a `Services` or `Util` citizen,
+or a downstream `on null` from the stage that could not build a world.
+The eager-evaluation grep
+(`grep -n 'CTGTestPredicates::[a-zA-Z]*(\[\?\$state' tests/*.php`)
+returns nothing; it caught one occurrence in `CTGMFASetupTest` during the
+batch, fixed the same way batch 1 fixed its eight.
