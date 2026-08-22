@@ -779,3 +779,161 @@ name-ascending, with the id as a tiebreak. The reading where "that same
 order" means *the caller's* id order is available in the doc's wording
 but is ruled out by the spec sentence, and a caller-ordered result would
 make a group listing non-deterministic under a duplicated id.
+
+### Part B: what "red" is allowed to look like
+
+Every pipeline in batch 1 that names a service is red, because
+`src/Services` and `src/Util` are the implementer's. What was verified
+instead, on every run of `cd staging && make test`:
+
+- **every file loads** — 0 aborted, so no parse error, no undefined
+  symbol at build time, no bad return shape;
+- **every failure traces to a missing class** — the error text on a red
+  result is `Class "…" not found`, or a downstream `on null` from the
+  stage that could not build a subject. Nothing fails for a reason that
+  would survive the implementation landing.
+
+Final state of the batch: 141 pipelines, 12 files, 24 pipelines green
+(the doubles, and the TOTP fixture's self-check), the rest red for the
+one legitimate reason.
+
+### The eager-evaluation trap, hit and fixed
+
+A predicate argument is evaluated at pipeline **build** time, not per
+execution, so `CTGTestPredicates::equals($state->getSubject()[...])`
+reads a `$state` that does not exist yet — and because `tests/run.php`
+`require`s each file at script scope, the failure is a **whole-file
+abort**, not one red pipeline. It was hit in eight places across three
+files (the ones comparing one part of the subject with another), and
+fixed the same way api-server fixed it: the comparison moves inside the
+assert closure and the predicate becomes `isTrue()`.
+
+The suite is now clean of the pattern —
+`grep -n 'CTGTestPredicates::[a-zA-Z]*(\[\?\$state' tests/*.php` returns
+nothing, which is the mechanical form of the check.
+
+### Fixtures that must not be the implementation
+
+Three cases need a value the implementation is the natural source of.
+Each is produced **test-side** instead, from the published algorithm:
+
+- **Forged JWTs.** `alg: none`, `alg: HS512`, a missing `kid`, a missing
+  claim, a tampered signature or payload, a foreign `iss`/`aud`, a list
+  `aud` — `issue()` cannot produce any of them. `CTGJWTVerifyTest`
+  carries a five-line HS256 signer over the same keyring secret.
+- **TOTP codes for an arbitrary step.** The window and replay cases need
+  the correct code for steps `n-2 … n+1`, which no table holds.
+  `CTGTOTPWindowTest` derives them by RFC 4226 dynamic truncation, and
+  its **first pipeline proves the derivation against the six published
+  RFC 6238 Appendix B vectors** before anything else uses it. That
+  pipeline is green today and is the reason the derived codes can be
+  trusted while the service does not exist.
+- **The leading-zero code.** The doc's `"000123"` is illustrative, not a
+  value any fixed secret produces. The case searches steps for the first
+  code beginning `000` and asserts on that one, then re-submits it with
+  the leading zeros stripped.
+
+The RFC 6238 **vector** cases themselves use the doc's literal values
+only — clock, step, eight-digit vector, six-digit expectation — and the
+secret is written as its published base32 constant
+`GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ`. For the same reason,
+`generateSecret`'s scripted twenty octets are the ASCII string
+`12345678901234567890`, so the expected base32 is a published constant
+rather than a value this suite computed for itself.
+
+### Cases bound at a different level than the doc states them
+
+Three cases could not be bound literally in batch 1. Each is bound at
+the level where the behavior is actually observable, and named here.
+
+- **"`confirmMFA` run twice (after an intervening disable and setup) —
+  the first code set no longer redeems; only the second does."**
+  `confirmMFA` is a `CTGAuthOps` flow, and Auth Flows are not in this
+  batch. Bound as: generate a set, `replaceAllForUser`, generate a
+  second, `replaceAllForUser` again — then the first set's codes are
+  `RECOVERY_CODE_INVALID` and the second's redeem. **The flow-level
+  binding belongs in the batch that owns `confirmMFA` and should be
+  added there; this is the storage-level half of it.**
+- **"Two concurrent rotations of `t1`."** A single-process fake suite has
+  no concurrency. Bound as two sequential rotations of the same token:
+  exactly one returns, the second is `REFRESH_TOKEN_REUSED`, and the
+  presented token never yields two live successors. That is the doc's
+  *observable* requirement; the atomicity requirement behind it is a
+  storage-level obligation the staging suite over MySQL is where it can
+  actually be exercised.
+- **"`one_time_ttl` omitting `password_reset` — succeeds, with the
+  documented default of 1800 filled in."** Nothing exposes the resolved
+  ttl map, so "filled in" is asserted through the only place it shows:
+  `issueOneTimeToken('u1','password_reset')['record']['expires_at']`
+  equals `now + 1800`.
+
+### Spec gap: `Util\CTGPasswordHasher`'s constructor is never declared
+
+The Engine Bindings section says `dummyHash` is
+`$this->hash(bin2hex($random->bytes(32)))` computed once at
+construction, which means the hasher takes a bound `RandomSource` — but
+neither the Class Inventory nor the Configuration Map declares
+`CTGPasswordHasher`'s config keys, and the shared configuration map's
+`hasher` entry is the hasher itself, not its construction.
+
+The suite assumes `CTGPasswordHasher::init(['random' => …])`, by analogy
+with every other constructed citizen. **Open for the spec owner:** name
+the key (and whether cost options are configurable) in the Class
+Inventory. If it is anything other than `random`, three pipelines in
+`CTGPasswordHasherContractTest.php` need the key changed and nothing
+else. The same gap, more mildly, covers `Util\CTGBase32Codec`, which the
+suite constructs with `new CTGBase32Codec()` and no arguments.
+
+### The Password Hasher Contract runs against the port, not one binding
+
+The doc's three cases say "one bound hasher". Each is asserted against
+the production `Util\CTGPasswordHasher` **and** against the doubles that
+can exhibit the property — which is why the doc ships a
+parameter-parity double at all: `CTGCountingHasher`'s `"hash: dummy"`
+carries no algorithm field, so parity is unassertable on it. Parity is
+compared **structurally** — every `$`-delimited field except the salt
+value and the digest, plus the salt *length* — never by wall clock,
+which the doc explicitly says is neither required nor expected.
+
+### "Any port unbound" means the fourteen contracts, not the five services
+
+The Eager Construction case reads "Auth flows with **any port** unbound".
+The pipeline enumerates the fourteen `Interfaces` bindings — `clock`,
+`random`, `hasher`, `cipher`, `mailer` and the nine storages — and
+asserts `INVALID_ARGUMENT` for each with the binding's name in `msg`.
+The five collaborating services (`jwt`, `totp`, `permission_service`,
+`recovery`, `token_lifecycle`) are bindings in the same map but are not
+*ports*, and the doc's word is "port", so they are not enumerated by that
+case. If the spec owner intends the service bindings to be covered by
+the same case, it is a two-line change to the array.
+
+### Ambiguity resolved: does `generate()` persist?
+
+`CTGRecoveryCodeService::generate` returns `{codes, hashes}` and the doc
+says nothing about storing them; `redeem` reads storage. The suite
+therefore treats storage as the **caller's** job — every redeem pipeline
+calls `replaceAllForUser` explicitly after generating — and asserts
+nothing about `generate` writing. An implementation that also persisted
+inside `generate` would fail those pipelines' setup, which is the
+correct outcome if the reading is right and a fast signal if it is not.
+
+### Ambiguity resolved: `resolveOneTimeToken` under a non-one-time purpose
+
+The doc gives `consumeOneTimeToken(t, "mfa_pending")` →
+`INVALID_ARGUMENT` and states that `resolveOneTimeToken` "rejects on
+exactly the same grounds as `consumeOneTimeToken` … with the same error
+types". The suite therefore asserts `INVALID_ARGUMENT` for
+`resolveOneTimeToken(t, "mfa_pending")` too, by that sentence rather
+than by a case of its own.
+
+### Boundaries pinned to the second, in both directions
+
+Where the doc gives one side of a comparison, the pipeline pins both, so
+an off-by-one cannot pass:
+
+| Rule | Rejects at | Passes at |
+|------|-----------|-----------|
+| `now > exp + leeway` | 1931 | 1930 |
+| `iat > now + leeway` | 969 | 970 |
+| refresh `expires_at <= now` | `now + refresh_ttl` | `now + refresh_ttl - 1` |
+| one-time `expires_at <= now` | 2800 | 2799 |
