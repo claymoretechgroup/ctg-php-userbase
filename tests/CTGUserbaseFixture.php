@@ -21,6 +21,7 @@ declare(strict_types=1);
 namespace CTG\Userbase\Tests;
 
 use CTG\Userbase\CTGUserbaseError;
+use CTG\Userbase\Endpoints\CTGUserbaseHTTP;
 use CTG\Userbase\Services\CTGAdminOps;
 use CTG\Userbase\Services\CTGAuthOps;
 use CTG\Userbase\Services\CTGJWTService;
@@ -269,6 +270,20 @@ final class CTGUserbaseFixture {
         return CTGAdminOps::init(array_merge($world['config'], [
             'auth_operations' => $world['auth'],
         ]));
+    }
+
+    // :: ARRAY, BOOL -> CTGUserbaseHTTP
+    // The endpoint layer over an already-built world. Only the cases that
+    // are stated about an HTTP response reach for this — the flow cases
+    // never do.
+    public static function http(array $world, bool $expose = false): CTGUserbaseHTTP {
+        return new CTGUserbaseHTTP([
+            'auth_operations'      => $world['auth'],
+            'admin_operations'     => self::adminOps($world),
+            'jwt'                  => $world['jwt'],
+            'clock'                => $world['clock'],
+            'expose_error_details' => $expose,
+        ]);
     }
 
     // :: CALLABLE -> STRING
