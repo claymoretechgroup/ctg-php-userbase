@@ -12,7 +12,7 @@ design-doc section that authorizes it.
 
 This spec adds **no behavior** beyond the design doc. It fixes: the PHP
 type surface, the engine bindings, the MySQL schema, the endpoint binding
-against **`ctg-php-api-server` 1.1.0**, and the package layout.
+against **`ctg-php-api-server` 2.0.0**, and the package layout.
 
 ---
 
@@ -863,10 +863,12 @@ caller, passed in by interface, never reached for from inside a service.
 ```php
 namespace CTG\Userbase\Endpoints;
 
-use CTG\ApiServer\CTGEndpoint;
-use CTG\ApiServer\CTGResponse;
-use CTG\ApiServer\CTGRequest;
-use CTG\ApiServer\CTGValidator;
+use CTG\APIServer\CTGAPIServer;
+use CTG\APIServer\CTGEndpoint;
+use CTG\APIServer\CTGRequest;
+use CTG\APIServer\CTGResponse;
+use CTG\APIServer\CTGServerError;
+use CTG\APIServer\CTGValidator;
 use CTG\Userbase\CTGUserbaseError;
 
 // All-static; never instantiated, so no constructor and no init
@@ -914,7 +916,21 @@ class CTGUserbaseHTTP
 
     // :: STRING -> (STRING -> ARRAY)
     // Builds the onAuth verifier for one required scope
+    // NOTE: returns the claim ARRAY on success and THROWS CTGUserbaseError
+    //       otherwise — api-server 2.0 turns a throw and a non-ARRAY
+    //       return into the same 401, so the two are indistinguishable
     public function verifier(string $requiredScope): callable;
+
+    // :: ARRAY, STRING -> ARRAY
+    // Builds the CTGAPIServer config map one entry-point file hands to
+    // CTGAPIServer::init: the deployment's cors and max_body_size, this
+    // object's expose_error_details, acceptedContentTypes forced to
+    // ['application/json'], and onAuth bound to verifier($requiredScope)
+    // NOTE: the one place the JSON-only posture is written — no entry
+    //       point repeats it and none can widen it
+    // NOTE: every entry point gets a verifier, public ones included; it
+    //       is invoked only for a method carrying ['auth' => true]
+    public function buildServerConfig(array $deployment, string $requiredScope = 'full'): array;
 
     // :: MIXED, INT, ARRAY<STRING,STRING|[STRING]> -> ctgResponse
     public function success(mixed $result, int $status = 200, array $headers = []): CTGResponse;
@@ -923,8 +939,15 @@ class CTGUserbaseHTTP
     public function noContent(array $headers = []): CTGResponse;
 
     // :: ctgUserbaseError, ARRAY<STRING,STRING|[STRING]> -> ctgResponse
-    // Pure builder over toHTTPError — the handler RETURNS this, it is
-    // never emitted here; see Failure Emission
+    // Turns a core error into what the client sees, dispatching on the
+    // envelope shape toHTTPError produced
+    // NOTE: THROWS CTGServerError for every MAP-shaped envelope — the
+    //       lifecycle emits it, gates its details against the server's
+    //       expose_error_details, and sends its headers
+    // NOTE: RETURNS a CTGResponse only for the plain-STRING 401
+    //       envelope, which no thrown error can produce
+    // NOTE: the call site is uniform either way — `return $http->failure($e)`
+    // WARNING: see Failure emission for why the two shapes differ
     public function failure(CTGUserbaseError $e, array $headers = []): CTGResponse;
 
     // :: VOID -> STRING|NULL
@@ -933,15 +956,16 @@ class CTGUserbaseHTTP
     public static function init(array $config): static;
 }
 
-class CTGUserbaseEndpoint extends CTGEndpoint
+// One class per URL, all-static; never instantiated, so no constructor
+// and no init. One method per HTTP verb the path binds, named for the
+// verb, each returning a CTGEndpoint that declares its own parameters
+// and then binds that one verb. Twenty-eight of them; the full list is
+// Endpoint file layout.
+class CTGUserbaseAuthLogin
 {
-    // Static Factory Method :: ARRAY -> ctgUserbaseEndpoint
-    // Forces acceptedContentTypes to ['application/json'] over whatever
-    // the caller passed, then defers to CTGEndpoint::init — which does
-    // new static($config) and therefore constructs this subclass
-    // NOTE: the one place the JSON-only posture is written; a
-    //       CTGUserbaseEndpoint that accepts a form body is unconstructable
-    public static function init(array $config): static;
+    // :: ctgUserbaseHTTP -> ctgEndpoint
+    // Declares the public POST half of /auth/login
+    public static function POST(CTGUserbaseHTTP $http): CTGEndpoint;
 }
 
 // All-static; never instantiated, so no constructor and no init
@@ -1158,16 +1182,23 @@ HOTP/TOTP algorithm"; Adaptation Notes).
 | `ext-sodium` | bundled | `SecretCipher` AEAD | Adaptation Notes → Storage (the cipher is a contract) |
 | `ext-json`, `ext-mbstring`, `ext-pdo` | bundled | envelopes, code-point counting, storage | — |
 | `ctg/php-db` | `^2.0` (path/lib) | `CTGDB` storage implementations | binding decision, this spec |
-| `ctg/php-api-server` | `^1.1` (path/lib) | endpoint layer | binding decision, this spec |
+| `ctg/php-api-server` | `^2.0` (path/lib) | endpoint layer | binding decision, this spec |
 | `ctg/php-test` | `^2.2` dev | conformance + staging suites | CTG standard |
 
-`ctg/php-api-server` is pinned at `^1.1` rather than `^1.0` because
-1.1.0 delivered the four additions this spec previously worked around —
-`CTGRequest::cookies()`, list-valued custom response headers with
-`Set-Cookie` as contract, `CTGResponse::raw()`, and the
-`acceptedContentTypes` endpoint config key — so the endpoint layer now
-binds first-class surface everywhere it once carried a local
-substitute.
+`ctg/php-api-server` is pinned at `^2.0`, tag **2.0.0** (commit
+`0db8533`). 1.1.0 delivered the four additions this spec originally
+worked around — `CTGRequest::cookies()`, list-valued custom response
+headers with `Set-Cookie` as contract, `CTGResponse::raw()`, and the
+`acceptedContentTypes` config key. 2.0.0 delivers the three the endpoint
+layer still worked around after that: the **open `CTGServerError` type
+set**, so this library's own error type names reach the client through
+the library's own envelope; **headers on a thrown typed error**; and
+**`CTGAPIServer::compose()`**, which makes a parameter belong to the
+method that declared it. It is a breaking major — the namespace,
+`CTGCORSPolicy`, the three `CTGResponse` factories, the config's owner,
+and `run()`'s owner all moved — and `^2.0` excludes 1.x deliberately:
+there is no shim and no alias, so nothing in this spec is written
+against both.
 
 **Nothing else.** No PSR interfaces, no UUID package, no mail library, no
 framework, and **no base32 package** — including
@@ -1196,7 +1227,7 @@ Package name follows the sibling convention (`ctg/php-db`,
         "psr-4": {
             "CTG\\Userbase\\": "src/",
             "CTG\\DB\\": "lib/ctg-php-db/src/",
-            "CTG\\ApiServer\\": "lib/ctg-php-api-server/src/"
+            "CTG\\APIServer\\": "lib/ctg-php-api-server/src/"
         }
     },
     "autoload-dev": {
@@ -1218,6 +1249,14 @@ Package name follows the sibling convention (`ctg/php-db`,
     }
 }
 ```
+
+There is **no `files` autoload entry.** api-server 2.0's recommended
+layout loads its endpoint producers that way because it writes them as
+named functions, which PSR-4 cannot autoload. This library writes them as
+static methods on per-URL classes in `CTG\Userbase\Endpoints`, so the
+existing PSR-4 map already reaches them and an entry point names a class
+rather than requiring a path. See [Endpoint file layout](#endpoint-file-layout)
+and [JC-25](#language-specific-decisions).
 
 `ctg/php-test` is **`require-dev`**, and `CTG\Test\` is mapped in
 **`autoload-dev`**, because it is the test framework and nothing in
@@ -1253,11 +1292,13 @@ ctg-php-userbase/
 │   │                     CTGBase32Codec)
 │   ├── Storage/         (9 CTGMySQL*Storage)
 │   ├── Endpoints/       (CTGUserbaseCookie, CTGUserbaseHTTP,
-│   │                     CTGUserbaseEndpoint, CTGUserbaseValidators)
+│   │                     CTGUserbaseValidators, and the 28 all-static
+│   │                     per-URL producer classes)
 │   └── Testing/         (15 doubles + CTGFixedGrants)
 ├── schema/
 │   └── mysql.sql
-├── endpoints/           (28 endpoint scripts — see Endpoint File Layout)
+├── bootstrap.php        (deployment wiring template; outside public/)
+├── public/              (28 entry-point files — see Endpoint file layout)
 ├── tests/               (conformance pipelines)
 ├── staging/             (gitignored; MySQL container fixture)
 └── lib/                 (vendored CTG siblings)
@@ -1611,8 +1652,8 @@ it is an `int`. `user_id` on the two membership operations is a
 | `toHTTPError(auth_error, expose?)` | `CTGUserbaseHTTP::toHTTPError(CTGUserbaseError, ?bool): array` |
 | `refreshCookie(token, max_age_seconds)` | `CTGUserbaseCookie::refreshCookie(string, int): string` |
 | `clearRefreshCookie()` | `CTGUserbaseCookie::clearRefreshCookie(): string` |
-| `readRefreshCookie(cookie_header_value)` | `CTGRequest::cookies(CTGUserbaseCookie::NAME): ?string` — api-server 1.1, see [Cookie handling](#cookie-handling) |
-| Endpoint definitions | one script per row — [Endpoint File Layout](#endpoint-file-layout) |
+| `readRefreshCookie(cookie_header_value)` | `CTGRequest::cookies(CTGUserbaseCookie::NAME): ?string` — see [Cookie handling](#cookie-handling) |
+| Endpoint definitions | one producer method per row, one entry-point file per path — [Endpoint file layout](#endpoint-file-layout) |
 
 `updatePermission` is the one administration operation whose **step
 order** the spec restates, because it is observable and easy to invert:
@@ -2891,15 +2932,36 @@ lexical: the `FOR UPDATE` row locks, below.
 
 ## Endpoint Binding
 
-Bound to `ctg-php-api-server` **1.1.0**. That library satisfies the four
-capabilities the design doc's Adaptation Notes → HTTP surface require,
-each as first-class surface: content-type rejection
-(`acceptedContentTypes`), cookie reading (`CTGRequest::cookies()`),
-`Set-Cookie` emission alongside the automatic headers (custom response
-headers, `Set-Cookie` named as contract), and a bodyless 204
-(`CTGResponse::noContent()`). `CTGResponse::raw()` covers the fifth
-thing this layer needs and the doc's capability list does not name: a
-failure envelope returned from a handler.
+Bound to `ctg-php-api-server` **2.0.0** (tag `2.0.0`, commit `0db8533`).
+That library satisfies the four capabilities the design doc's Adaptation
+Notes → HTTP surface require, each as first-class surface: content-type
+rejection (`acceptedContentTypes`, a **server** config key in 2.0),
+cookie reading (`CTGRequest::cookies()`), `Set-Cookie` emission alongside
+the automatic headers (custom response headers, `Set-Cookie` named as
+contract), and a bodyless 204 (`CTGResponse::initNoContent()`).
+
+2.0.0 adds three things this layer needs that the doc's capability list
+does not name:
+
+- **An open `CTGServerError` type set.** Any non-empty string is a valid
+  error type, so this library's own type names — `PERMISSION_DENIED`,
+  `GROUP_NOT_FOUND`, `TOTP_CODE_REPLAYED` — go out verbatim in the
+  library's own failure envelope. Under 1.1 they could not, which is the
+  whole reason the 1.1 binding hand-built every failure body.
+- **Headers on a thrown typed error.** A `CTGServerError` carries a
+  header map, so a failure that must also set a cookie no longer has to
+  be a hand-built body returned from the handler.
+- **Per-URL composition.** `CTGAPIServer::compose()` merges several
+  single-verb `CTGEndpoint` values into one served method map, so a
+  parameter belongs to the method that declared it rather than to
+  whichever binding happened to sit next to it.
+
+**Three renames run through every code block below**, and they are
+mechanical: the namespace is `CTG\APIServer`, the policy class is
+`CTGCORSPolicy`, and the three response factories are `initJSON`,
+`initNoContent`, and `initRaw`. `CTGResponse::initRaw()` survives in
+exactly one place — the plain-string 401 envelope, which no thrown error
+can produce. See [Failure emission](#failure-emission).
 
 ### Item endpoints
 
@@ -2947,27 +3009,42 @@ spelling difference.
 
 ### Endpoint file layout
 
-Twenty-eight scripts — one per **path**, not one per table row
-(api-server Core Concept 1). The design doc's endpoint table has 41
-method rows across 28 distinct paths, and api-server binds methods
-per-endpoint, so `/me` is one script carrying GET and PATCH,
-`/admin/user` is one carrying GET, PATCH, and DELETE, and so on. Scripts
-ship in
-`endpoints/` and are copied or symlinked into the deployment's document
-root.
- Each begins by requiring a deployment-owned wiring file that
-returns a composed `CTGUserbaseHTTP`.
+Two files per path, in two places, because 2.0 splits **declaring** an
+endpoint from **serving** one.
+
+**Twenty-eight entry-point files under `public/`** — one per **path**,
+not one per table row. The design doc's endpoint table has 41 method rows
+across 28 distinct paths, and filesystem routing resolves a path to a
+file, so `/me` is one file carrying GET and PATCH, `/admin/user` is one
+carrying GET, PATCH, and DELETE, and so on. `public/` is the deployment's
+document root. Each file requires the deployment-owned wiring file, which
+sits **outside** the document root and returns the composed
+`CTGUserbaseHTTP` together with the deployment's own CORS and body-size
+values, then builds one `CTGAPIServer`, composes that path's producers,
+and runs.
+
+**Forty-one producer methods across twenty-eight classes in
+`src/Endpoints/`** — one method per table row, named for its HTTP verb,
+each returning a `CTGEndpoint` that declares its own parameters and binds
+that one verb. `compose()` merges them. This is what makes a path with
+three methods three independent declarations rather than one endpoint
+whose parameters have to be untangled by declaration order.
+
+The two halves line up one-to-one: `public/admin/user.php` composes
+`CTGUserbaseAdminUser::GET`, `::PATCH`, and `::DELETE`.
 
 ```
-endpoints/
-├── bootstrap.php                 # deployment wiring; returns CTGUserbaseHTTP
+bootstrap.php                     # deployment wiring; returns
+                                  # [CTGUserbaseHTTP, deployment map]
+                                  # (outside the document root)
+public/
 ├── auth/
 │   ├── register.php              POST /auth/register
 │   ├── verify-email.php          POST /auth/verify-email
 │   ├── login.php                 POST /auth/login
 │   ├── refresh.php               POST /auth/refresh
 │   ├── logout.php                POST /auth/logout
-│   └── mfa/verify.php            POST /auth/mfa/verify
+│   └── mfa/verify.php            POST /auth/mfa/verify   [mfa_pending scope]
 ├── password/
 │   ├── forgot.php                POST /password/forgot
 │   └── reset.php                 POST /password/reset
@@ -3006,71 +3083,189 @@ api-server already carries. `/admin/group` is a directory rather than a
 (`/admin/group/member`), and a file and a directory cannot share a name.
 `/admin/user` stays a flat `user.php` because it has none.
 
-`admin/bootstrap.php` (the endpoint) is distinct from `bootstrap.php`
-(the wiring include); the wiring file sits outside the document root in a
-real deployment.
+`public/admin/bootstrap.php` (the endpoint) is distinct from
+`bootstrap.php` (the wiring include). Under 2.0 they can no longer
+collide: the wiring file is one directory above the document root, and
+the entry point reaches it as `dirname(__DIR__, 2) . '/bootstrap.php'`.
+
+The producer classes carry the same 28 names, path-derived and prefixed:
+
+| Path | Class | Methods |
+|------|-------|---------|
+| `/auth/login` | `CTGUserbaseAuthLogin` | `POST` |
+| `/auth/mfa/verify` | `CTGUserbaseAuthMFAVerify` | `POST` |
+| `/me` | `CTGUserbaseMe` | `GET`, `PATCH` |
+| `/me/email/confirm` | `CTGUserbaseMeEmailConfirm` | `POST` |
+| `/admin/user?id=` | `CTGUserbaseAdminUser` | `GET`, `PATCH`, `DELETE` |
+| `/admin/group/member?id=&user_id=` | `CTGUserbaseAdminGroupMember` | `POST`, `DELETE` |
+
+— and so on for the remaining twenty-two, by the same rule: `CTGUserbase`
++ the path segments in `PascalCase` with acronyms uppercased (`MFA`), the
+query parameter contributing nothing to the name. A method is named for
+its verb and nothing else, so `compose()`'s argument list reads as the
+table row it implements.
 
 ### Endpoint shape
 
-Every script follows one shape. `POST /auth/login`:
+Every path follows one shape, in two halves.
+
+**The entry-point file.** `public/auth/login.php`, and every one of the
+other twenty-seven differs only in which producers it names:
 
 ```php
 <?php
 declare(strict_types=1);
 
-$http = require __DIR__ . '/../bootstrap.php';   // CTGUserbaseHTTP
+require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
-CTGUserbaseEndpoint::init(['cors' => $cors, 'max_body_size' => 65536,
-                           'expose_error_details' => $exposeErrorDetails])
-    ->POST(function (CTGRequest $request) use ($http) {
-        try {
-            $result = $http->auth()->login([
-                'email'      => $request->params('email'),
-                'password'   => $request->params('password'),
-                'ip'         => CTGUserbaseHTTP::clientIp(),
-                'user_agent' => $request->headers('user-agent'),
-            ]);
-        } catch (CTGUserbaseError $e) {
-            return $http->failure($e);
-        }
-        if ($result['mfa_required'] === true) {
-            return $http->success($result);            // no cookie
-        }
-        return $http->success(
-            ['user' => $result['user'],
-             'access_token' => $result['state']['access_token'],
-             'access_expires_at' => $result['state']['access_expires_at']],
-            200,
-            ['Set-Cookie' => CTGUserbaseCookie::refreshCookie(
-                $result['state']['refresh_token'],
-                $result['state']['refresh_expires_at'] - $http->now())]
-        );
-    })
-    ->requiredBodyParam('email', CTGUserbaseValidators::email())
-    ->requiredBodyParam('password', CTGUserbaseValidators::opaque())
+use CTG\APIServer\CTGAPIServer;
+use CTG\Userbase\Endpoints\CTGUserbaseAuthLogin;
+
+/**
+ * @var CTG\Userbase\Endpoints\CTGUserbaseHTTP $http
+ * @var array $deployment
+ */
+[$http, $deployment] = require dirname(__DIR__, 2) . '/bootstrap.php';
+
+CTGAPIServer::init($http->buildServerConfig($deployment))
+    ->compose([CTGUserbaseAuthLogin::POST($http)])
     ->run();
 ```
 
-Administration scripts call `$http->admin()` instead of `$http->auth()`;
-nothing else about the shape differs.
+**`dirname(__DIR__, 2)` is depth-dependent, and four files are deeper.**
+`public/auth/login.php` sits two levels below the package root; the
+nested ones — `public/auth/mfa/verify.php`,
+`public/me/email/index.php` and its two siblings, and
+`public/admin/group/index.php` and `member.php` — sit three, and write
+`dirname(__DIR__, 3)`. It is the only line in an entry-point file that is
+not identical across all twenty-eight, which is reason enough to say so
+here rather than let a copied file resolve to the wrong directory.
 
-Fixed rules across every script:
+`$deployment` carries the two values this library does not own — `cors`
+and `max_body_size`. `buildServerConfig` supplies the other three, so no
+entry point states `acceptedContentTypes`, `expose_error_details`, or
+`onAuth`, and no entry point can get one of them wrong. `bootstrap.php`
+returns both — the wired `CTGUserbaseHTTP` and that deployment map — as a
+two-element list, so a single `require` is the whole of an entry point's
+setup. A path binding several methods composes several producers:
 
-1. **Authentication** is `->POST($h, ['auth' => true])` plus
-   `->onAuth($http->verifier('full'))` — or `verifier('mfa_pending')` on
-   `/auth/mfa/verify`. `CTGEndpoint`'s auth gate already emits exactly
-   the design doc's 401: status 401, body
+```php
+CTGAPIServer::init($http->buildServerConfig($deployment))
+    ->compose([
+        CTGUserbaseAdminUser::GET($http),
+        CTGUserbaseAdminUser::PATCH($http),
+        CTGUserbaseAdminUser::DELETE($http),
+    ])
+    ->run();
+```
+
+**The producer.** `src/Endpoints/CTGUserbaseAuthLogin.php`:
+
+```php
+<?php
+declare(strict_types=1);
+
+namespace CTG\Userbase\Endpoints;
+
+use CTG\APIServer\CTGEndpoint;
+use CTG\APIServer\CTGRequest;
+use CTG\APIServer\CTGResponse;
+use CTG\Userbase\CTGUserbaseError;
+
+class CTGUserbaseAuthLogin
+{
+    // :: ctgUserbaseHTTP -> ctgEndpoint
+    // Declares the public POST half of /auth/login
+    public static function POST(CTGUserbaseHTTP $http): CTGEndpoint {
+        return CTGEndpoint::init()
+            ->requiredBodyParam('email', CTGUserbaseValidators::email())
+            ->requiredBodyParam('password', CTGUserbaseValidators::opaque())
+            ->POST(function (CTGRequest $request) use ($http): CTGResponse {
+                try {
+                    $result = $http->auth()->login([
+                        'email'      => $request->params('email'),
+                        'password'   => $request->params('password'),
+                        'ip'         => CTGUserbaseHTTP::clientIp(),
+                        'user_agent' => $request->headers('user-agent'),
+                    ]);
+                } catch (CTGUserbaseError $e) {
+                    return $http->failure($e);
+                }
+                if ($result['mfa_required'] === true) {
+                    return $http->success($result);            // no cookie
+                }
+                return $http->success(
+                    ['user' => $result['user'],
+                     'access_token' => $result['state']['access_token'],
+                     'access_expires_at' => $result['state']['access_expires_at']],
+                    200,
+                    ['Set-Cookie' => CTGUserbaseCookie::refreshCookie(
+                        $result['state']['refresh_token'],
+                        $result['state']['refresh_expires_at'] - $http->now())]
+                );
+            });
+    }
+}
+```
+
+Administration producers call `$http->admin()` instead of
+`$http->auth()`; nothing else about the shape differs.
+
+**Parameters are declared before the verb, and that ordering is
+normative.** Under api-server 2.0 a parameter declaration is *captured by
+the next binding*, so a `requiredBodyParam` written after `->POST(...)`
+is an **orphan** and `compose()` rejects the whole entry rather than
+serving a method whose parameter is silently absent. The 1.1 spelling —
+handler first, parameters after — is exactly inverted, and it is the one
+transcription error that turns a working declaration into a broken one,
+so every producer in this library declares parameters first. A producer
+that binds no verb at all is likewise rejected at `compose()`.
+
+Fixed rules across every producer:
+
+1. **Authentication** is `->POST($h, ['auth' => true])` on the binding.
+   The verifier is **server-wide**: `buildServerConfig` puts
+   `verifier('full')` in the server's `onAuth`, and the one entry point
+   that needs the other scope —
+   `public/auth/mfa/verify.php` — asks for it by name,
+   `$http->buildServerConfig($deployment, 'mfa_pending')`. A server has
+   exactly one verifier in 2.0, and that is sufficient here because
+   **scope is a property of the path, not of the method**: `mfa_pending`
+   is accepted at `/auth/mfa/verify` and nowhere else, and that path
+   binds one method. No handler and no operation performs a scope check
+   of its own, and none may be added — a second scope reaching a second
+   method of the same path would need a second server, which means a
+   second path, which the design doc's endpoint table does not have.
+
+   `['auth' => true]` must be the boolean `true`. api-server 2.0 rejects
+   `['auth' => 1]`, `'true'`, and `null` at the binding with a
+   `\RuntimeException`, rather than reading them as public — a
+   definition-time failure, and the reason no producer here writes a
+   truthy stand-in.
+
+   The auth gate emits exactly the design doc's 401: status 401, body
    `{"success":false,"result":"Authorization token required"}`, identical
    for a missing, malformed, unverifiable, expired, or wrong-scope token
-   (`CTGEndpoint.php`, lifecycle step 6 — the auth gate). Nothing else
-   is needed to satisfy the
-   401 half of the Authorization contract.
+   (lifecycle step 6). 2.0 widens that identity by one case: a verifier
+   that **returns a non-array** — `null` included — is the same 401 as
+   one that threw, byte for byte, so `verifier()` cannot produce a
+   distinguishable outcome by returning rather than throwing. Nothing
+   else is needed to satisfy the 401 half of the Authorization
+   contract.
 2. **Permission** is never checked at the endpoint. The operation checks
    it as its own first step and throws `PERMISSION_DENIED`, which maps to
    403 with the operation-failure shape. This is the doc's ruling under
    Endpoint Layer → Authorization, step 2, and Release Gate 8.
 3. **The actor** is `$request->claims()` — the verified claim array, from
-   the token and never from the request. A `user_id` in a body is never
+   the token and never from the request. Under 2.0 `claims()` and
+   `token()` return `null` on any method that did not declare
+   `['auth' => true]`, whatever the request carried, so an actor read is
+   only ever reachable from a method that opted in. **No endpoint here
+   reads a token or a claim on a public method**: `/auth/logout` and
+   `/auth/refresh` authenticate off the refresh **cookie**, whose
+   accessor is unaffected, and `logout` and `refresh` take
+   `{refresh_token}` rather than an actor. Nothing had to be rebound to
+   `headers('authorization')`. A `user_id` in a body is never
    read on an authenticated endpoint. The core reads
    `actor['permissions']`, `actor['scoped_permissions']`,
    `actor['group_ids']`, and `actor['sub']` from that structure and
@@ -3091,11 +3286,27 @@ Fixed rules across every script:
    from request-global state **at the endpoint layer only**; the core
    still receives it as an opaque value.
 5. **Every parameter** is declared with `requiredBodyParam` /
-   `bodyParam` / `requiredQueryParam` / `queryParam`, which produces
-   exactly the doc's parameter-failure envelope: 400 with
-   `{ "<name>": "Required" }`, all violations reported together
-   (`CTGEndpoint.php`, lifecycle step 7 — validate).
-6. **Validators** come from `CTGUserbaseValidators`. `password`,
+   `bodyParam` / `requiredQueryParam` / `queryParam`, **before** the
+   verb, which produces exactly the doc's parameter-failure envelope: 400
+   with `{ "<name>": "Required" }`, all violations reported together
+   (lifecycle step 7 — validate). Two names may repeat across the methods
+   of one path — `/admin/group?id=` declares `id` on GET, PATCH, and
+   DELETE — and under composition each declaration belongs to its own
+   producer, so there is nothing to deduplicate and no collision.
+6. **Validators** come from `CTGUserbaseValidators`, and **none of their
+   check predicates throws.** api-server 2.0 contains a throwing
+   predicate: any `\Throwable` other than a `CTGValidationError` becomes
+   a `CHECK_FAILED` carrying the fixed message `'Validation failed'`,
+   with the original on the error's `context`, which never reaches the
+   wire. That message would land in the 400 field-error map in place of
+   the validator's own, so every bespoke validator here returns `false`
+   for a value it rejects rather than raising — including on a value of
+   the wrong PHP type, which is how a query parameter arrives as
+   `?roles[]=x`. `roleNameList()`, `permissionStringList()`, and
+   `strictBool()` are the three that a strict-typed closure would have
+   made throw, and all three are written to test the shape first and
+   return `false`. The design doc's parameter-failure expectations are
+   therefore unchanged by the containment rule. `password`,
    `new_password`, `current_password`, `token`, `secret`, `code`, and
    `recovery_code` use `opaque()` — a string validator that permits the
    empty string — so that an empty submission produces the core's typed
@@ -3105,8 +3316,11 @@ Fixed rules across every script:
    core ([JC-6](#language-specific-decisions)).
 7. **CORS** config is supplied by the deployment. The design doc fixes no
    origin values and no CORS mechanism (Not Part of the API), and
-   `CTGEndpoint` requires a policy, so it is deployment configuration
-   passed straight through.
+   `CTGAPIServer` requires a policy, so it is deployment configuration
+   passed straight through `buildServerConfig`'s `$deployment` argument.
+   The class is `CTGCORSPolicy` in 2.0, and its `validate()` now rejects
+   a method outside the HTTP set — a definition-time tightening that
+   changes no response.
 8. **The cookie's `Max-Age`** is
    `refresh_expires_at - $http->now()` — the refresh token's *remaining*
    lifetime, per The Refresh Cookie. `$http->now()` reads the injected
@@ -3114,13 +3328,17 @@ Fixed rules across every script:
    `Util` and `Storage`, which Release Gate 1 forbids, and would make the
    cookie's `Max-Age` unassertable under the fixed-clock double while
    every other timestamp in the same response stayed fixed.
-9. **`expose_error_details` has one owner: `CTGUserbaseHTTP`.** It is the
-   design doc's config key and `toHTTPError` is what consumes it. The
-   value is *also* handed to `CTGEndpoint`'s own `expose_error_details`
-   so that the errors api-server raises before a handler runs — 405, 413,
-   the content-type rejection — disclose no more than ours do. Both reads
-   come from the single configured value; there is no second setting to
-   keep in step.
+9. **`expose_error_details` has one owner: `CTGUserbaseHTTP`**, and
+   under 2.0 exactly **one consumer**: the server. It is the design doc's
+   config key; `buildServerConfig` hands it to `CTGAPIServer`, and the
+   lifecycle gates `details` there — on the errors api-server raises
+   before a handler runs (405, 413, the content-type rejection) and on
+   the `CTGServerError` this library throws, through one code path.
+   `toHTTPError` keeps its `?bool $expose` parameter because the design
+   doc names it and the conformance cases assert both settings against
+   it, but `failure()` calls it with `true` and lets the server decide
+   what escapes. There is exactly one configured value and now exactly
+   one place that reads it at emission time.
 
 ### Group, scope, and permission-rename parameter declarations
 
@@ -3215,14 +3433,15 @@ the table and never its form.
 
 The doc requires any non-empty body whose content type is not JSON to be
 rejected 400 "before any parameter is read and before any flow runs"
-(Request and Response Shapes). `CTGEndpoint`'s default accepted set is
+(Request and Response Shapes). `CTGAPIServer`'s default accepted set is
 `['application/json', 'application/x-www-form-urlencoded']` — one media
 type wider than the doc allows.
 
-`CTGUserbaseEndpoint::init()` closes that by forcing
+`CTGUserbaseHTTP::buildServerConfig()` closes that by forcing
 `'acceptedContentTypes' => ['application/json']` into the config it hands
-`CTGEndpoint::init()`, over whatever the caller passed. That key is
-api-server 1.1's own: lifecycle step 4 normalizes the incoming
+`CTGAPIServer::init()`, over whatever the deployment passed. That key is
+api-server's own — an endpoint key in 1.1, a **server** key in 2.0, which
+is why the forcing moved with it: lifecycle step 4 normalizes the incoming
 `Content-Type` down to its bare media type, tests membership of the
 configured set, and rejects a non-member with **status 400** and the
 `INVALID_CONTENT_TYPE` envelope
@@ -3239,8 +3458,16 @@ pins the status and the failure *shape* for this rejection, not a type
 name.
 
 Forcing rather than defaulting is deliberate, and it is the one place the
-JSON-only posture is written: no endpoint script repeats it and none can
-widen it by accident. `acceptedContentTypes` **restricts** api-server's
+JSON-only posture is written: no entry-point file repeats it and none can
+widen it by accident. Under 1.1 the same forcing lived in a
+`CTGUserbaseEndpoint extends CTGEndpoint` subclass, because the key was
+an endpoint key and `CTGEndpoint::init()` took a config array. **That
+subclass is gone.** `CTGEndpoint::init()` takes no arguments in 2.0, so
+there is no config for a subclass to intercept, and the one thing the
+subclass existed to do is now done at the server. See
+[JC-13](#language-specific-decisions) and
+[JC-26](#language-specific-decisions).
+`acceptedContentTypes` **restricts** api-server's
 parser table and never widens it, so this narrows a set rather than
 adding to one — a media type must appear in both the endpoint's list and
 the library's parser table to be parsed at all.
@@ -3251,8 +3478,10 @@ per-request state exists anywhere in this library.
 ### Cookie handling
 
 - **Writing**: `['Set-Cookie' => CTGUserbaseCookie::refreshCookie($t, $maxAge)]`
-  in the `CTGResponse` custom-headers map, on `json`, `noContent`, and
-  `raw` alike. Under api-server 1.1 `Set-Cookie` is **contract**: never
+  in the `CTGResponse` custom-headers map, on `initJSON`,
+  `initNoContent`, and `initRaw` alike — and, new in 2.0, in a thrown
+  `CTGServerError`'s header map, which is validated by the same routine
+  and emitted through the same one. `Set-Cookie` is **contract**: never
   stripped, never reordered, never merged into a comma-joined line, and
   emitted after the automatic headers. A `STRING` value emits one header
   line; an `ARRAY<STRING>` emits one line per element in list order. One
@@ -3265,7 +3494,7 @@ per-request state exists anywhere in this library.
   rather than part-way through a response.
 - **Reading**: `$request->cookies(CTGUserbaseCookie::NAME)`. This library
   parses no cookie header of its own; `CTGUserbaseCookie` has no reader.
-  api-server 1.1's accessor parses `headers('cookie')` once per request
+  The accessor parses `headers('cookie')` once per request
   and memoizes the map, and its rules are the design doc's
   `readRefreshCookie` rules verbatim: split on `;`, trim each pair, split
   each pair at its **first** `=`, drop a pair carrying no `=`, first
@@ -3296,6 +3525,13 @@ per-request state exists anywhere in this library.
   }
   ```
 
+  The call site is unchanged from the 1.1 binding; what changed is where
+  the header ends up. `REFRESH_TOKEN_REUSED` maps to the plain-string
+  401, so this one stays a returned `CTGResponse::initRaw` carrying the
+  header — 2.0's headers-on-a-thrown-error does not reach it. A
+  map-shaped failure passing headers gets them through the thrown
+  `CTGServerError` instead, and no endpoint here does that today.
+
   The endpoint decides only that the stored value is now worthless. The
   chain revocation and the `REFRESH_REUSE_DETECTED` dispatch — carrying
   the `revoked_count` the error brought with it — both already happened
@@ -3308,24 +3544,80 @@ per-request state exists anywhere in this library.
 
 ### Failure emission
 
-Success responses use `CTGResponse::json()` / `noContent()`. Failure
-responses use **`CTGResponse::raw()`**. Neither of the other two fits:
-`CTGResponse::json` hard-codes `success: true`, and the lifecycle's own
-failure path renders a thrown `CTGServerError` through
-`toResult()` — an `array`, so it can carry neither the plain-string
-authorization envelope nor the design doc's own type names
-(`CTGServerError::TYPES` has no `PERMISSION_DENIED`). `raw` emits the
-caller's bytes verbatim at the caller's status, without the success
-envelope, and defaults no `Content-Type`.
+Success responses use `CTGResponse::initJSON()` / `initNoContent()`.
 
-`CTGUserbaseHTTP::failure()` is therefore a **pure builder** that returns
-a `CTGResponse`. It emits nothing, writes nothing, and terminates
-nothing:
+Failures split, because `toHTTPError` produces **two envelope shapes**
+and api-server 2.0 can carry only one of them as a thrown error.
+
+**Map-shaped envelopes — 403, 404, 409, 422, 500 — are a thrown
+`CTGServerError`.** This is what 2.0's open type set bought. The library
+emits the envelope, gates `details` against the server's
+`expose_error_details`, encodes through `_safeJsonEncode`, and sends the
+error's own headers, all on the same path a success takes:
+
+```php
+// throws CTGServerError, which lifecycle step 8 reports as itself
+['status' => $status, 'envelope' => $envelope] =
+    $this->toHTTPError($e, true);
+throw new CTGServerError(
+    $envelope['type'],
+    $envelope['message'],
+    $status,
+    $envelope['details'] ?? null,
+    $headers
+);
+```
+
+`toHTTPError` is called with `$expose = true` so it hands over the
+details it built; **the server does the gating**, once, for our errors
+and the lifecycle's alike. `toHTTPError` itself is unchanged — it is the
+design doc's function, the conformance cases assert it directly in both
+`expose` settings, and nothing about that moved.
+
+The emitted bytes are the same bytes the 1.1 binding hand-built.
+`_sendFailure` writes `{"success":false,"result":<result>}` and
+`CTGServerError::toResult()` builds `<result>` as
+`['type' => …, 'message' => …]` plus `details` when and only when details
+are non-null **and** exposed — key names, key order, and the
+present-or-absent rule for `details` all matching the design doc's
+operation-failure shape exactly. Two 2.0 corrections apply and both are
+in our favour: `details` is never emitted as `null`, and the type is
+ours rather than one of `CTGServerError::TYPES`' nine.
+
+**The plain-string 401 envelope cannot be thrown, and has two
+producers.** `toResult()` returns an `array` and the lifecycle passes it
+to `_sendFailure` as the whole `result` value, so a thrown
+`CTGServerError` can only ever produce a **map** in `result`. There is no
+subclass hook: `toResult()`'s return type is `array`. The design doc's
+`{"success":false,"result":"Authorization token required"}` is therefore
+produced by:
+
+1. **The lifecycle's own step-6 401**, for every failure that happens in
+   the verifier — the ten `TOKEN_*` types — and for a missing or empty
+   bearer token. Nothing in this library builds it; the gate emits it.
+2. **A returned `CTGResponse::initRaw()`**, for the failures that happen
+   in an **operation on a public method** — `REFRESH_TOKEN_UNKNOWN`,
+   `REFRESH_TOKEN_EXPIRED`, and `REFRESH_TOKEN_REUSED` out of `refresh`,
+   plus `/auth/refresh` with no cookie at all. `POST /auth/refresh`
+   authenticates off the cookie, so it declares no `['auth' => true]`,
+   so step 6 never runs, so there is no gate to emit the 401 for it.
+
+`initRaw` is the whole residue of the 1.1 arrangement, and it is
+confined to that one envelope:
 
 ```php
 public function failure(CTGUserbaseError $e, array $headers = []): CTGResponse
 {
-    ['status' => $status, 'envelope' => $envelope] = $this->toHTTPError($e);
+    ['status' => $status, 'envelope' => $envelope] = $this->toHTTPError($e, true);
+
+    if (is_array($envelope)) {
+        throw new CTGServerError(
+            $envelope['type'], $envelope['message'], $status,
+            $envelope['details'] ?? null, $headers
+        );
+    }
+
+    // The plain-STRING envelope — no thrown error can carry it.
     $map = ['Content-Type' => 'application/json; charset=utf-8'];
     foreach ($headers as $name => $value) {
         // The envelope is always JSON, so the library's own Content-Type
@@ -3334,7 +3626,7 @@ public function failure(CTGUserbaseError $e, array $headers = []): CTGResponse
         if (strcasecmp($name, 'Content-Type') === 0) { continue; }
         $map[$name] = $value;
     }
-    return CTGResponse::raw(
+    return CTGResponse::initRaw(
         $status,
         json_encode(['success' => false, 'result' => $envelope]),
         $map
@@ -3342,7 +3634,7 @@ public function failure(CTGUserbaseError $e, array $headers = []): CTGResponse
 }
 ```
 
-The handler **returns** what it builds and never throws:
+**The call site is uniform, and unchanged from the 1.1 binding:**
 
 ```php
 } catch (CTGUserbaseError $e) {
@@ -3350,37 +3642,53 @@ The handler **returns** what it builds and never throws:
 }
 ```
 
-Returning rather than throwing is what makes the failure carry headers.
-The lifecycle builds a thrown `CTGServerError`'s response from the error
-alone, with no `CTGResponse` in hand, so a thrown failure cannot attach a
-`Set-Cookie` — api-server states this and names returning
-`CTGResponse::raw()` as the answer (*Step 8 — Handler*). Returning also
-keeps the failure on the lifecycle's own emission path, so the CORS
-headers already sent in step 1, the response's own headers, and its body
-all go out through one mechanism in one order, exactly as they do for a
-success.
+`failure()` either throws or returns, and no producer has to know which.
+That is the one place in this library where a method's control flow
+depends on its argument, and it is deliberate: the alternative — two
+public members, `raiseFailure()` and `unauthorized()` — would put the
+envelope-shape rule into 41 catch blocks, where every new error type is a
+chance to pick the wrong one. The shape rule lives in `toHTTPError` and
+is read in exactly one place. The signature comment says so, in capitals,
+at the declaration.
 
 **Both envelope shapes are JSON and both carry
 `Content-Type: application/json; charset=utf-8`.** The design doc's
-authorization failure is a plain string *in the `result` field* —
-`{"success":false,"result":"Authorization token required"}` — and not a
+authorization failure is a plain string *in the `result` field* and not a
 `text/plain` body: "Every response body is JSON and uses one envelope"
-(Request and Response Shapes). Because `raw` defaults no content type,
-that one header is supplied explicitly, at this single call site.
+(Request and Response Shapes). The two halves get it differently, and the
+difference is api-server's, not ours:
+
+- **The thrown half** gets it automatically. `_sendFailure` emits
+  `application/json; charset=utf-8` and records `content-type` as an
+  automatic name, so a `Content-Type` in the error's own header map would
+  be **skipped entirely** — 2.0's unified collision rule, and 2.0's one
+  observable lifecycle change. No producer passes one, and one passed by
+  mistake cannot produce a second, conflicting line.
+- **The `initRaw` half** defines no content type of its own
+  (`definesContentType()` is `false` for `initRaw`, which is exactly why
+  a raw caller's header survives), so `content-type` never enters
+  `_automaticHeaders` and the header in the response's map is the only
+  one emitted. `failure()` therefore supplies it explicitly, and drops a
+  caller-supplied one from `$headers` so that the map it hands `initRaw`
+  holds exactly one `Content-Type` — its own. That filter is this
+  library's, at this single call site; without it the caller's value
+  would win, because the lifecycle has no automatic name to defend here.
 
 The only headers callers actually pass here are `Set-Cookie` directives —
 the clearing directive on a reuse-detected `/auth/refresh`, and on
-`/me/email/revert`.
+`/me/email/revert`. The reuse case is a plain-string 401, so it goes out
+on the `initRaw` half; `Set-Cookie` is contract on both.
 
-`toHTTPError` itself is pure and is what the conformance cases assert
-against. `failure()` is now pure as well, which leaves **no place in this
-library that writes output outside a `CTGResponse`** and no `exit`
-anywhere in it.
+Throwing keeps the failure on the lifecycle's emission path exactly as
+returning did: the CORS headers sent in step 1, the error's own headers,
+and its body all go out through one mechanism in one order. Neither half
+writes output itself, so there is still **no place in this library that
+writes output outside a `CTGResponse` or a `CTGServerError`**, and no
+`exit` anywhere in it.
 
-`failure()` keeps its name rather than becoming `failureResponse()`: it
-now returns what its siblings `success()` and `noContent()` return, so
-the trio stays symmetric, and no implementation exists against the old
-`never` signature, so a rename would protect no call site.
+`failure()` keeps its name. It is still the one thing a producer calls
+with a `CTGUserbaseError`, and both `raiseFailure` and `failureResponse`
+would name half of what it does.
 
 ### Error-to-HTTP mapping
 
@@ -3425,6 +3733,13 @@ resolves true; `expose` defaults to the constructor's
 `expose_error_details`, which is the design doc's config key. The core
 always populates `$data`; the endpoint layer decides what escapes.
 
+`failure()` calls `toHTTPError($e, true)` and lets the server's own
+`expose_error_details` — the same configured value — do the gating at
+emission, so a `details` key is present on the wire under exactly the
+same condition either way. `toHTTPError`'s `$expose` parameter is
+therefore still meaningful and still asserted directly by the conformance
+cases; it is `failure()` that stopped being the gate.
+
 `GROUP_NOT_FOUND`'s 404 response is **byte-identical** to
 `USER_NOT_FOUND`'s in both `expose_error_details` settings, because
 neither carries `details`. That identity is load-bearing: it is half of
@@ -3447,9 +3762,13 @@ column is the design-doc section that authorizes it. JC-1 through JC-15
 were ruled and confirmed; JC-16 through JC-18 arise from the two-class
 split and the mail-event constants and remain flagged for ruling; JC-19
 through JC-23 arise from the groups and scoped-roles amendment and have
-been ruled. Rows are in numeric order; a number is never reused, so
-JC-7's withdrawal and JC-12's and JC-13's removal stay visible as
-strikethroughs rather than being reclaimed.
+been ruled; JC-24 through JC-27 arise from the rebind to
+`ctg-php-api-server` 2.0.0 and are recorded in full in
+`DECISIONS-08-22-26.md`. Rows are in numeric order; a number is never
+reused, so JC-7's withdrawal and JC-12's and JC-13's removal stay visible
+as strikethroughs rather than being reclaimed. **JC-12 is partly
+reinstated as JC-24** — the 2.0 surface answered most of what it recorded
+and left one case standing.
 
 | # | Decision | Rationale | Design-doc authority |
 |---|----------|-----------|----------------------|
@@ -3464,8 +3783,8 @@ strikethroughs rather than being reclaimed.
 | **JC-9** | `status` is `VARCHAR`, not `ENUM`; no foreign keys | An unrecognized stored status must be readable and must not be rewritten; a mid-cascade `adminDeleteUser` failure must leave a stripped-but-present account. Both states are unrepresentable under `ENUM` / `ON DELETE` constraints. | Status Values; Administration — Users (cascade-before-delete case) |
 | **JC-10** | Timestamps are `int` everywhere — never `DateTimeImmutable` | "A `timestamp` is an integer count of seconds since the Unix epoch." | Data Shapes |
 | **JC-11** | `JWT::$leeway` is set wide and restored, and time checks are re-done here | php-jwt validates `exp`/`iat` inside `decode`, ahead of the issuer and audience checks the doc orders before them; the engine offers no switch. | Adaptation Notes → JWT engine |
-| **JC-12** | ~~The failure envelope is emitted directly rather than through `CTGResponse`~~ — **removed; no longer a spec decision** | `ctg-php-api-server` 1.1.0 added `CTGResponse::raw()`, which renders any body at any status without the success envelope. `CTGUserbaseHTTP::failure()` is a pure builder returning a `raw` response that the handler returns, so nothing is emitted directly and there is no decision left to record. See [Failure emission](#failure-emission). | Endpoint Layer → Request and Response Shapes |
-| **JC-13** | ~~`CTGUserbaseEndpoint::_getContentType()` override enforces JSON-only~~ — **removed; no longer a spec decision** | `ctg-php-api-server` 1.1.0 added the `acceptedContentTypes` config key. `CTGUserbaseEndpoint::init()` forces `['application/json']` and the base class's own gate does the rejecting, so the override is gone. See [JSON-only bodies](#json-only-bodies). | Request and Response Shapes |
+| **JC-12** | ~~The failure envelope is emitted directly rather than through `CTGResponse`~~ — **removed; superseded by JC-24** | `ctg-php-api-server` 1.1.0 removed the direct emission; 2.0.0 moved the map-shaped envelope onto a thrown `CTGServerError` and left one shape behind. What survives is recorded as JC-24, not here. | Endpoint Layer → Request and Response Shapes |
+| **JC-13** | ~~`CTGUserbaseEndpoint::_getContentType()` override enforces JSON-only~~ — **removed; the subclass itself is gone under 2.0** | 1.1.0's `acceptedContentTypes` key removed the override; 2.0.0 moved that key to the server and left `CTGEndpoint::init()` argumentless, so there is no endpoint config for a subclass to intercept and no `CTGUserbaseEndpoint` at all. The forcing moved to `CTGUserbaseHTTP::buildServerConfig()`. See [JSON-only bodies](#json-only-bodies) and JC-26. | Request and Response Shapes |
 | **JC-14** | Storage-generated `CHAR(32)` random-hex ids | The `insert` contracts return the id, so generation is storage-private. Unguessable ids also matter for `/me/session?id=`. Release Gate 1's grep-for-randomness rule is satisfied because storage classes are substitutable contracts. | UserStorage / RefreshTokenStorage `insert`; Release Gates 1 |
 | **JC-15** | Contracts keep their design-doc names (`Clock`, `UserStorage`, …) without the `CTG` class prefix | They live in the dedicated `CTG\Userbase\Interfaces` namespace, and a 1:1 name match with the doc's port table is what makes the surface auditable. Every non-interface class does carry the prefix. | Required — Ports table; CTG code style |
 | **JC-16** *(flagged)* | `CTGAdminOps` binds `CTGAuthOps` and delegates the attempt-delay policy and the shared email/password validation to it | `bootstrapAdmin` must apply `checkAttempt` and must validate email and password, but the doc defines `checkAttempt` exactly once, under Auth Flows. The alternatives are duplicating the rule in two classes or lifting it into a third — both worse. This is a binding the doc does not name, so it is flagged rather than assumed. | bootstrapAdmin steps 2 and 5 (attempt policy under the fixed identifier `"bootstrap"`; "validate `password` against the password policy"); adminCreateUser step 1; Attempt Delay Policy |
@@ -3475,6 +3794,10 @@ strikethroughs rather than being reclaimed.
 | **JC-20** | Every claim-list membership test is `in_array(…, true)`; every claim read is guarded with `is_array()` | `strict_types` governs parameters, not `in_array`'s internal comparison, so a loose test makes `"0"` and `0` interchangeable inside a permission list. The doc says "absence never grants" and "the result is false if the claim is not a list"; this is its mechanical form. | `hasPermission`; `hasPermissionInAnyForm` |
 | **JC-21** | Memberships are a junction table (`user_group_members`), not a JSON column on the user row; the group entity table is `user_groups` | A membership is an edge between two id-keyed entities, so the schema can declare the invariant instead of the application maintaining it: two `ON DELETE CASCADE` foreign keys, a composite primary key that makes membership idempotent by construction, an indexed `EXISTS` for the membership filter, and `DELETE … WHERE group_id = ?` for the cascade — whose affected-row count is already the answer. The engine floor stays MySQL 8.0+ / MariaDB 10.5+ because no `JSON_TABLE` is needed. The `user_groups` name also sidesteps `GROUPS` being reserved in MySQL 8.0, so no statement needs backticks. Full rationale under [Why membership is a junction table](#why-membership-is-a-junction-table). | `UserStorage.removeGroupFromAll` / `listByGroups`; SQL schema is the implementation's concern |
 | **JC-22** | `strictBool()` is a bespoke validator, not `CTGValidator::bool()` | api-server's `bool()` preps `"true"`/`"false"` into booleans. The doc requires `scoped: "true"` to be a 400 keyed `scoped` with no coercion, and lists `null`, `0`, `1`, and `"false"` as failures too. | Validation Rules → Role Scope Flag; Endpoint conformance cases |
+| **JC-24** | The plain-string 401 envelope is a returned `CTGResponse::initRaw()`; every other failure is a thrown `CTGServerError` | `CTGServerError::toResult()` returns an `array` and the lifecycle passes it as the whole `result`, so a thrown error can only ever put a **map** in `result`. The design doc's authorization envelope is a plain string in that field. Where the failure arises in the verifier the lifecycle's own step-6 401 produces it; where it arises in an operation on a **public** method — `refresh`, whose credential is the cookie — nothing else can, so `initRaw` stays for exactly that. `failure()` dispatches on the shape so no producer has to. | Request and Response Shapes; Error-to-HTTP Mapping |
+| **JC-25** | Producers are static methods on per-URL classes, not named functions | api-server 2.0's recommended layout writes producers as named functions loaded through composer's `files` entry. Forty-one of those would be global-namespace surface for a library meant to be embedded, and namespacing them would still need a `files` entry because PSR-4 cannot autoload a function. Static methods on 28 classes in the existing `CTG\Userbase\Endpoints` namespace autoload for free, group by path the way the entry-point files do, and match the two all-static classes (`CTGUserbaseCookie`, `CTGUserbaseValidators`) that namespace already holds. `compose()` takes values and never paths, so the layout is entirely ours to choose. | — (packaging); api-server README → Recommended Layout |
+| **JC-26** | Shared server configuration is built once by `CTGUserbaseHTTP::buildServerConfig()`; `CTGUserbaseEndpoint` is deleted | 2.0 moved `cors`, `max_body_size`, `expose_error_details`, `acceptedContentTypes` and `onAuth` onto the server and left `CTGEndpoint::init()` argumentless, so the 1.1 subclass has nothing to intercept. One factory keeps the three values this library owns out of all 28 entry-point files, which is what the subclass was for. Verb-first and acronym-uppercase per the CTG naming rule. | Request and Response Shapes; CTG code style |
+| **JC-27** | The auth scope is a property of the **path**, expressed as the entry point's choice of verifier | A 2.0 server has exactly one `onAuth`, and this library needs two token scopes. It gets them for free: `mfa_pending` is accepted at `/auth/mfa/verify` and nowhere else, that path binds one method, and each path is its own server — so `buildServerConfig($deployment, 'mfa_pending')` in that one entry point is the whole mechanism. No handler or operation performs a scope check, which keeps every wrong-scope token indistinguishable from a missing one at the gate, as the doc requires. | Endpoint Layer → Authorization; Token scopes |
 | **JC-23** | `group_ids`'s ascending-by-id order is **not** a spec decision — the design doc mandates it. The only latitude taken is *how*: `ORDER BY group_id ASC` on the assembly query rather than a `position` column on the junction | The doc's set rule states membership is a set rendered "ascending by id, duplicates removed", and pins the case `resolveGrants(["reader"], [5, 1])` → `[1, 5]`. So enrolment order is not a thing this binding gives up; it is a thing the doc does not have. What is genuinely open is where the ordering comes from, and a `position` column is refused: it would store an order nothing reads, need maintaining on every membership write, and make two rows disagree with the canonical form `resolveGrants` produces anyway. `ORDER BY group_id ASC` produces the canonical order at the source, so no layer above storage ever sees another one. `CTGMemoryUserStorage` sorts identically, so the two bindings cannot disagree. | `resolveGrants` → The set rule; `effectiveRoles` (group order determines role order) |
 
 ---
@@ -3513,11 +3836,13 @@ api-server 1.1.0 added `CTGRequest::cookies()` but no `CTGRequest::ip()`,
 so this one stands as ruled.
 
 **RQ-6 — api-server has no `success:false` response factory.**
-**Superseded by `ctg-php-api-server` 1.1.0:** `CTGResponse::raw()` emits
-any body at any status without the success envelope, so
-`CTGUserbaseHTTP::failure()` builds a `CTGResponse` the handler returns.
-`toHTTPError` stays pure, `failure()` is pure too, and the direct
-emission and the `exit` this question settled on are both gone.
+**Superseded twice.** 1.1.0's `CTGResponse::raw()` removed the direct
+emission and the `exit`. 2.0.0's **open `CTGServerError` type set** went
+further: every map-shaped failure is now a thrown typed error carrying
+this library's own type name, and api-server writes the `success:false`
+envelope itself. One shape still has no factory — the plain-string 401 —
+and it is the one place `initRaw` survives. See
+[JC-24](#language-specific-decisions).
 
 **RQ-7 — the design doc contradicted itself on `REFRESH_TOKEN_REUSED`.**
 **Resolved in the design doc:** the stale 403 `"Session expired"` line is
@@ -3559,18 +3884,43 @@ identity cipher, counting hasher (with the deliberate space in
 for the scoped-authority actors. No
 database, no HTTP server. The endpoint cases are request-shape-in /
 response-shape-out: they call `toHTTPError`, the two cookie builders, and
-the handler closures directly. A failure is now a returned `CTGResponse`
-like a success, so a failure case asserts against that object's status,
-body, and header map — there is no output to buffer, no `exit` to work
-around, and no emitter double to write, because nothing in this library
-writes output. Where a case needs the *emitted* header lines rather than
-the response object — the clearing `Set-Cookie` on a reuse-detected
-`/auth/refresh`, sitting alongside the automatic and CORS headers — it
-drives `CTGUserbaseEndpoint` through a subclass overriding api-server's
-protected `_sendStatus` / `_sendHeader` / `_appendHeader` / `_sendBody`
-seams and asserts against the captured ordered line list. That is the
-technique api-server's own lifecycle tests use, and the only one that can
-represent a repeated header name.
+the producers' handler closures directly. A producer is a pure function
+of a `CTGUserbaseHTTP`, so a case obtains its endpoint by calling the
+static method and reads the declaration back through
+`CTGEndpoint::exportDeclaration()` — no server, no request, no emission.
+api-server documents that accessor as *used by `CTGAPIServer::compose()`
+only*; reading it from a test is a deliberate exception, taken because it
+is the only way to reach a handler closure without standing up a server,
+and it is read and never written. Cases that need the lifecycle instead —
+auth, validation, content-type rejection — build a real server, as below.
+
+A failure case asserts one of two things, matching the two shapes:
+
+- a **thrown `CTGServerError`**, asserted on its `type`, `httpStatus`,
+  `headers()`, and `toResult(true)` / `toResult(false)` — the last being
+  what pins the `details` gating and the absent-not-null rule;
+- a **returned `CTGResponse`** for the plain-string 401, asserted on its
+  status, body, and header map.
+
+There is still no output to buffer, no `exit` to work around, and no
+emitter double to write, because nothing in this library writes output.
+Where a case needs the *emitted* header lines rather than the object —
+the clearing `Set-Cookie` on a reuse-detected `/auth/refresh`, sitting
+alongside the automatic and CORS headers — it drives a **`CTGAPIServer`**
+subclass overriding the protected `_sendStatus` / `_sendHeader` /
+`_appendHeader` / `_sendBody` seams and asserts against the captured
+ordered line list. The eleven ambient-PHP seams moved from `CTGEndpoint`
+to `CTGAPIServer` in 2.0, unchanged in signature and semantics, so the
+technique is the same one and only the class being subclassed changed.
+It is what api-server's own lifecycle tests use, and the only one that
+can represent a repeated header name.
+
+Two composition-time failures are conformance cases in their own right,
+because both are silent until the request arrives: a producer that
+declares a parameter **after** its verb orphans it, and a producer that
+binds no verb at all is rejected — `compose()` throws for each, and a
+case per producer asserts the composed method map instead of trusting the
+declaration order by eye.
 
 **Staging suite** — `ctg-php-staging` MySQL 8.0 container as the fixture,
 with the real `CTGMySQL*Storage` classes against `schema/mysql.sql`. The
@@ -3619,7 +3969,7 @@ would otherwise creep back in:
 - No middleware pipeline, router, route table, or dispatch mechanism —
   filesystem routing and per-endpoint declarations only.
 - No CORS mechanism or origin values — deployment configuration handed to
-  `CTGEndpoint`.
+  `CTGAPIServer` through `buildServerConfig`.
 - No transport rate limiting, CSRF component, or CAPTCHA.
 - No JWT, HOTP/TOTP, or password-hash implementation of our own.
 - No logging port and no audit trail of any kind.
@@ -3708,8 +4058,21 @@ dependencies.
     behind `users.update(['group_ids' => …])`, the `group_ids` assembly
     query and its ascending order, and the group-side
     `removeRoleFromAll`'s LIKE-escape argument.
-14. Endpoint layer — `CTGUserbaseValidators`, `CTGUserbaseCookie`,
-    `CTGUserbaseHTTP`, `CTGUserbaseEndpoint`, then the 28 endpoint
-    scripts in table order.
+14. Endpoint layer, in four steps, because each is written against the
+    one before it:
+    1. `CTGUserbaseValidators` and `CTGUserbaseCookie` — no api-server
+       state, buildable and assertable on their own.
+    2. `CTGUserbaseHTTP` — `toHTTPError` first (pure, and what every
+       failure case asserts), then `verifier`, then
+       `buildServerConfig`, then `success` / `noContent` / `failure`.
+       `failure`'s two-shape dispatch is the piece to get right before
+       any producer exists, because all 41 of them call it.
+    3. The 28 producer classes in table order, parameters declared
+       before the verb in every one.
+    4. The 28 entry-point files under `public/`, plus the
+       `bootstrap.php` wiring template. These are the thinnest files in
+       the package — one `buildServerConfig`, one `compose`, one
+       `run` — and they come last because a producer must exist before
+       an entry point can name it.
 15. Conformance suite — every case in the design doc, against the
     doubles; then the staging suite against the container.
