@@ -350,3 +350,153 @@ was asked — replacing the `raw()` cookie-on-failure workaround with a
 thrown error carrying headers — is logged in full in the first entry
 above, because the failure in question is a plain-string 401 and the
 substitution is not available for it.
+
+---
+
+## Scaffold
+
+Judgment calls made bringing the repository up from `docs/` + `.gitignore`
+to a built, green, empty-suite staging environment. No library source was
+written; everything below is manifest, schema, vendoring, or container.
+
+### `composer.json` follows the spec verbatim, plus two additions the spec's text cannot install without
+
+**Context.** The spec's Pinned Dependencies section prints a complete
+`composer.json`. Installed as printed, it fails on two counts.
+
+**Choice.** The spec's text is reproduced key-for-key — name, version,
+the `>=8.2` floor, the three-namespace `autoload` map, `CTG\Test\` in
+`autoload-dev`, `ctg/php-test` in `require-dev`, no `files` entry. Two
+keys the spec does not print were added, and nothing the spec prints was
+changed.
+
+**Why — `repositories`.** `ctg/php-test` is not on Packagist, so
+`require-dev: {"ctg/php-test": "^2.2"}` resolves to nothing and the whole
+install aborts. A `path` repository at `lib/ctg-php-test` makes it
+resolvable from the copy the spec already requires to be there; composer
+symlinks it into `vendor/ctg/php-test`. This is consistent with the
+dependency table, which types the sibling pins as `(path/lib)`. The
+`autoload-dev` PSR-4 entry is left exactly as the spec prints it — it now
+duplicates the path package's own autoload, harmlessly, and removing it
+would be an edit to spec text for a cosmetic reason. `ctg/php-db` and
+`ctg/php-api-server` need no repository entry: the spec does not `require`
+them at all, it reaches them by PSR-4 into `lib/`.
+
+**Why — `config.policy.advisories.ignore-id`.** Composer 2.10 refuses to
+install a package covered by a security advisory. `firebase/php-jwt` is
+covered by **PKSA-y2cr-5h3j-g3ys / CVE-2025-45769** ("weak encryption"),
+whose affected range is `<7.0.0` — every version the spec's `^6.10` can
+select. So the spec's pin is uninstallable as written on a current
+composer, not merely warned about.
+
+**This is flagged, not resolved.** Widening the pin to `^7.0` is a spec
+change and an engine-binding change — the spec's JWT section is written
+against 6.x call shapes (`new Key(…, 'HS256')` at every decode site is a
+release-gate audit) — so it is not a scaffolding decision. The advisory
+is ignored **by id, with the reason inline in the manifest**, so the
+install proceeds and the question stays visible. **Open question for the
+spec owner: bump `firebase/php-jwt` to `^7.0` and re-audit the JWT
+engine-binding section, or accept CVE-2025-45769 deliberately and record
+that acceptance in the spec rather than in a composer config key.**
+
+### `lib/` is a working-tree copy, matching what the siblings already do
+
+`ctg-php-db/lib/ctg-php-test` and `ctg-php-api-server/lib/ctg-php-test`
+are directory copies, not symlinks, so the three siblings were copied the
+same way. `.git`, `vendor/`, `staging/`, `lib/` and `.claude/` were
+excluded from each copy — the sibling copies carry their `.git`, but a
+nested repository inside a gitignored directory buys nothing and a nested
+`staging/` would be a second container definition sitting in the tree.
+
+Versions vendored, each from a clean working tree:
+`ctg-php-db` 2.0.0 (`e638594`), `ctg-php-api-server` 2.0.0
+(`0db8533`, `git describe` → `2.0.0`, the commit the spec names),
+`ctg-php-test` 2.2.0 (`50550c7`; the repo carries no tags, so the version
+is read from its `composer.json`).
+
+### `tests/run.php` is api-server's copy, not ctg-php-test's original
+
+The two differ by one line: api-server passes
+`['haltOnFailure' => false, 'timeout' => 30000]` to `start()` where the
+`basic-runner` original passes only `haltOnFailure`. api-server's copy was
+taken, per the brief. The conformance suite here is large and the runner
+is single-process, so the per-pipeline timeout is the more useful default.
+
+### The empty suite is genuinely green — no placeholder test was added
+
+`php tests/run.php` with no `*Test.php` files reports
+`Files: 0/0 passed` and **exits 0**: the glob returns `[]`, every counter
+stays at zero, and the exit expression is satisfied. So the fallback the
+brief allowed for — a trivial `CTGSmokeTest.php` — was not needed and was
+not written. Nothing in `tests/` but the runner.
+
+### Staging: the db service is MySQL 8.0 in the base compose file, not an overlay
+
+**Context.** The template ships `mariadb:11` in `docker-compose.yml` and a
+`docker-compose.mysql.yml` overlay that swaps in `mysql:8.0`; the overlay
+is reachable only through `make up-mysql`. The spec's Testing Posture
+names "`ctg-php-staging` MySQL 8.0 container as the fixture".
+
+**Choice.** The `db` service in `docker-compose.yml` was changed to
+`mysql:8.0` with the matching `mysqladmin ping` healthcheck, and
+`docker-compose.mysql.yml` was deleted along with its two `make` targets.
+
+**Why.** `make down`, `make test`, `make composer`, `make shell-db` and
+`make ps` all invoke `docker compose` with no `-f`, which resolves to
+`docker-compose.yml` alone. With the engine in an overlay, the stack a
+developer starts and the stack every other target addresses are described
+by different files — the healthcheck in particular would name
+`healthcheck.sh`, which the MySQL image does not have. Putting the
+project's actual engine in the base file makes every target agree, and
+the overlay had no remaining purpose once it was the default.
+
+### The schema is bind-mounted into the init directory, not copied into `data/`
+
+`../schema/mysql.sql` is mounted read-only at
+`/docker-entrypoint-initdb.d/01-schema.sql`, on top of the template's
+`./data` mount. The alternative — copying the DDL into `staging/data/` —
+would put a second copy of the schema in the tree, in a gitignored
+directory, where it would silently drift from the committed one. The
+template's own demo fixtures (`data/init.sql`, `data/guitars.sql`) were
+removed; `data/scenarios/` is kept, so `make load-scenario` and
+`make dump` still work.
+
+Verified: all ten tables present on first start, both membership foreign
+keys created, tables `utf8mb4_bin`.
+
+### The Dockerfile override installs sodium as well as zip
+
+The recorded zip override (libzip-dev + `docker-php-ext-install zip`) was
+applied — this is the first CTG PHP library with runtime composer
+dependencies, so it is the case that note anticipated. Two additions:
+
+- `libsodium-dev` and `ext-sodium`. The spec requires `ext-sodium` for
+  `Util\CTGSodiumSecretCipher`, and the base image has neither the
+  extension nor the headers; `docker-php-ext-install sodium` fails at
+  `configure` without the `-dev` package. Found by the build failing, not
+  by reading.
+- `libzip-dev` without `unzip`. Composer warns that it is falling back to
+  the PHP zip extension and that archive permissions are lost. Nothing
+  installed here ships an executable bit that matters, so the warning is
+  accepted rather than adding another package.
+
+### Ports 8096 / 8097 / 3318
+
+Taken from the next free pair after `ctg-php-api-server` (8094/8095),
+checked against every sibling `staging/.env` and against `docker ps`. The
+DB port mapping the template ships was **kept** (the db/api-server
+siblings dropped theirs) and set to 3318 — 3307 is `ctg-php-staging`,
+3317 is `ctg-php-idp`. A host-reachable MySQL port is worth having on the
+one library in this family whose storage layer is most of the delivery.
+The full registry, including the DB ports, is written into
+`staging/.env.example` so the next project can read it off one file.
+
+### `src/` is directories and `.gitkeep`s only
+
+The six subdirectories from the spec's File structure section exist with
+`.gitkeep` markers, and `public/` likewise. `bootstrap.php` was **not**
+created — the spec's Implementation Order puts it at step 14.4 as the
+wiring template, and an empty file there would be indistinguishable from
+an unfinished one. `schema/mysql.sql` needs no marker: it is real content,
+lifted verbatim from the fenced block in the MySQL Schema section
+(148 lines, comments included).
