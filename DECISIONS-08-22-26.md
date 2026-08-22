@@ -629,3 +629,153 @@ constant and the prose that justified the old value. It does not touch
 the doc's step order, the leeway *policy* value (`leeway_seconds`, which
 applies to steps 8 and 9 only and is untouched), or any error mapping.
 Recorded in the spec at the constant, at verify step 4, and in JC-11.
+
+---
+
+## Tests
+
+Judgment calls made writing the conformance suite (design doc
+**Conformance Test Cases**, commit `9a75d84`) and the instruments it runs
+on. Every entry is context, choice, why.
+
+### Part A is library source, written as a test instrument
+
+**Context.** The brief for batch 1 is conformance tests, but the doc's
+first conformance section is **Test Doubles** — the fakes are "part of
+the conformance contract" — and no pipeline can even load without
+`CTGUserbaseError`, the fourteen `Interfaces`, and the fifteen `Testing`
+doubles. Nothing under `src/Services`, `src/Util`, `src/Storage` or
+`src/Endpoints` was written; those are the implementer's.
+
+**Choice.** `src/CTGUserbaseError.php`, `src/Interfaces/` (14 files) and
+`src/Testing/` (15 doubles + `CTGFixedGrants`) were implemented exactly
+to the spec's Class Inventory, committed on their own, ahead of any test
+file.
+
+**Why.** The doubles are the only part of the library the tests
+*execute* rather than *describe*: a pipeline asserting
+`$recoveryCodes->calls('findByHash') === 1` is asserting about the
+instrument as much as about the implementation. Writing them first, and
+proving them through the Test Doubles pipelines, means a later red
+pipeline is unambiguous — it is the missing service, never a broken fake.
+
+### `throwOn()` and `calls()` are on every double, not only the memory ones
+
+**Context.** The spec puts `calls(string $method): int` on "every memory
+double" and `throwOn(string $method): static` on "every double".
+
+**Choice.** Both are on all fifteen, including `CTGFixedClock`,
+`CTGScriptedRandom`, the two hashers, `CTGIdentityCipher` and
+`CTGRecordingMailer`. `CTGFixedGrants` has neither — it is not a double.
+
+**Why.** They are one mechanism: a single private `_record($method)`
+counts the call and then throws when the method is armed, so exposing the
+counter costs nothing once `throwOn` exists, and it satisfies the spec's
+own stated reason for uniformity — "a case never has to ask which doubles
+happen to count". An armed call is **counted before it throws**: the call
+happened, and a case asserting "the flow tried" must be able to see it.
+Forced failures are `\RuntimeException`, not `CTGUserbaseError`: a
+storage fault is not one of the fifty-three typed outcomes, and using a
+typed error would let a flow's own catch swallow it.
+
+### The recording surface is duplicated per class rather than extracted to a trait
+
+The spec's `Testing` inventory is exactly fifteen doubles plus
+`CTGFixedGrants`. A shared trait or base class would be a citizen of the
+namespace the inventory does not name, so the ~15-line
+`_calls`/`_throwOn`/`_record` block is repeated. Duplication here buys an
+inventory that matches the spec file-for-file.
+
+### `CTGScriptedRandom` throws when the script is exhausted
+
+**Context.** The doc says `bytes(n)` "returns the next `n` octets from a
+prearranged sequence supplied by the test" and is silent on running out.
+
+**Choice.** `\RuntimeException` naming the offset and the script length.
+It does not wrap, pad, or fall back to real randomness.
+
+**Why.** Every alternative produces a *value*, and a case that
+under-scripts would then assert against a value nothing chose —
+precisely the failure mode the scripted source exists to eliminate.
+`script()` replaces the sequence and rewinds; `consumed()` is added so a
+case can assert how many octets an operation actually drew (the JTI
+cases care: 16 octets, not 20).
+
+### Storage doubles assign ids; `insert()` honours a supplied one where the port allows
+
+`CTGMemoryGroupStorage` ids are a counter from 1, reset at construction —
+storage-assigned, stable within a case, and never taken from the caller,
+per the port. Its `insert()` **throws** on a duplicate name, standing in
+for the unique index the MySQL binding carries; `findByName` is the read
+side of the same rule.
+
+`CTGMemoryUserStorage`, `CTGMemoryRefreshTokenStorage` and
+`CTGMemoryOneTimeTokenStorage` assign `u1…`, `rt1…`, `ott1…` **only when
+the record carries no id**. Their ports return a string id whose
+generation the design doc never fixes, and the conformance cases name
+users as `"u1"` directly, so a supplied id has to survive. Recovery-code
+ids are always storage-assigned (`rc1…`): `replaceAllForUser` takes
+hashes, not records, so nothing else could assign one.
+
+### Every double takes `{records?: [ARRAY]}` and seeds through its own `insert`
+
+Seeding runs the same code path a case's `insert()` would, so a seeded
+record and an inserted one are shaped identically. The call counters and
+`modifiedIds()` are **cleared after seeding**, so `calls()` measures the
+case and not its fixture.
+
+### `CTGMemoryPermissionStorage` reaches roles through a bound `RoleStorage`
+
+**Context.** `renameInRoles` and `removeFromRoles` are cascades over the
+*role* table. In the MySQL binding both tables are in one database; an
+in-memory permission map has no such reach.
+
+**Choice.** A `roles` key in its config, typed `Interfaces\RoleStorage`.
+Unbound, both cascades are no-ops returning 0. Bound, they read `list()`
+and write `update(name, permissions, scoped)` — the port's own methods,
+never a back door — and return the number of roles touched, leaving
+non-holders unwritten.
+
+**Why.** The doc requires the cascade to be one storage operation rather
+than a flow-level loop; keeping it inside the storage double preserves
+that shape, and going through the contract means a case can still count
+what the cascade touched.
+
+### `CTGParityHasher`'s parity is a property of construction, not of measurement
+
+`hash()` emits
+`$argon2id$v=19$m=65536,t=4,p=1$<22-char salt>$<43-char digest>`, and
+`dummyHash()` is memoized at construction from a NUL-prefixed literal
+through the **same** encoder. Algorithm, version, cost fields and salt
+length are therefore identical between the two by construction, which is
+exactly what the doc's parity case asserts, and no wall-clock measurement
+is involved. The encoder is deterministic so `verify()` can re-derive;
+that is a property of the fake, not a claim about a real KDF.
+`CTGCountingHasher` keeps the deliberate space in `"hash: dummy"`, with
+the reason recorded on the constant so nobody "fixes" it.
+
+### `CTGFixedGrants::claims()` returns all ten claim keys
+
+**Context.** The spec's signature lists `permissions?`,
+`scoped_permissions?`, `group_ids?`, `sub?`, `scope?` as parts and says
+the method "returns a full claim array" — silent on `iat`, `exp`, `jti`.
+
+**Choice.** All ten keys of the `$claims` shape, with `iat`/`exp`/`jti`
+defaulted (`0`, `0`, thirty-two zeroes) and every one overridable.
+
+**Why.** "Full claim array" against a shape the spec pins at ten keys
+reads as all ten, and the scoped-authority actors that use this fixture
+read only the three list claims, so filler values are inert for them. A
+case that asserts on the envelope supplies it. **Flagged for the spec
+owner:** if `claims()` was meant to be the seven-key actor envelope, this
+is the one place to correct it.
+
+### Ambiguity resolved: `listByIds` ordering
+
+The design doc says `listByIds` returns the subset "in that same order",
+where the antecedent is `list`'s name-ascending order; the PHP spec says
+"in name-ascending order" outright. The double implements
+name-ascending, with the id as a tiebreak. The reading where "that same
+order" means *the caller's* id order is available in the doc's wording
+but is ruled out by the spec sentence, and a caller-ordered result would
+make a group listing non-deterministic under a duplicated id.
