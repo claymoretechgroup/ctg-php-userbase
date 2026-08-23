@@ -113,6 +113,37 @@ final class CTGUserbaseFixture {
         'email:change', 'mfa:manage', 'sessions:manage',
     ];
 
+    // The sixteen reserved `admin` permissions, in their stated order.
+    // `groups:*` is LAST because it was appended; the order is what the
+    // Reserved Roles cases assert, so it must not be resorted.
+    public const ADMIN_PERMISSIONS = [
+        'users:read', 'users:create', 'users:update', 'users:delete',
+        'roles:read', 'roles:create', 'roles:update', 'roles:delete',
+        'permissions:read', 'permissions:create', 'permissions:update', 'permissions:delete',
+        'groups:read', 'groups:create', 'groups:update', 'groups:delete',
+    ];
+
+    // Every contract method each storage double carries, so a case that
+    // says "every storage double configured to throw on any method" can
+    // arm the whole surface instead of naming methods by hand.
+    public const STORAGE_METHODS = [
+        'users'           => ['findById', 'findByEmail', 'insert', 'update', 'list',
+                              'listByGroups', 'delete', 'existsWithRole',
+                              'removeRoleFromAll', 'removeGroupFromAll'],
+        'roles'           => ['findByName', 'list', 'insert', 'update', 'delete'],
+        'groups'          => ['findById', 'findByName', 'list', 'listByIds', 'insert',
+                              'update', 'delete', 'removeRoleFromAll'],
+        'permissions'     => ['findByName', 'findById', 'list', 'insert', 'rename',
+                              'delete', 'renameInRoles', 'removeFromRoles'],
+        'refresh_tokens'  => ['insert', 'findByHash', 'findById', 'markUsed', 'revoke',
+                              'listActiveByUser', 'revokeChain', 'revokeAllForUser'],
+        'one_time_tokens' => ['insert', 'findByHash', 'markUsed', 'invalidateAllForUser'],
+        'recovery_codes'  => ['replaceAllForUser', 'findByHash', 'markUsed',
+                              'countUnused', 'deleteAllForUser'],
+        'login_attempts'  => ['record', 'countFailuresSince', 'lastAttemptAt'],
+        'used_jtis'       => ['find', 'insert', 'markConsumed', 'incrementFailure'],
+    ];
+
     /**
      *
      * Static Methods
@@ -179,7 +210,9 @@ final class CTGUserbaseFixture {
 
         $roles       = CTGMemoryRoleStorage::init(['records' => $options['roles'] ?? []]);
         $groups      = CTGMemoryGroupStorage::init(['records' => $options['groups'] ?? []]);
-        $permissions = CTGMemoryPermissionStorage::init(['roles' => $roles]);
+        $permissions = CTGMemoryPermissionStorage::init([
+            'roles' => $roles, 'records' => $options['permissions'] ?? [],
+        ]);
 
         $world = [
             'clock'           => $clock,
@@ -429,6 +462,104 @@ final class CTGUserbaseFixture {
             }
         }
         throw new \RuntimeException('no wrong code available — the reachable window covered every candidate');
+    }
+
+
+    /* Batch 3 — RBAC helpers */
+
+    // :: {sub?:STRING, permissions?:[STRING], scoped_permissions?:[STRING], group_ids?:[INT]} -> ARRAY
+    // An administrator's claim array: all sixteen reserved `admin`
+    // permissions in the global form, which is what `admin` resolves to
+    public static function admin(array $parts = []): array {
+        return self::actor(array_merge(['permissions' => self::ADMIN_PERMISSIONS], $parts));
+    }
+
+    // :: STRING, [STRING], BOOL -> ARRAY
+    // One role record in the Data Shapes shape
+    public static function roleRecord(string $name, array $permissions = [], bool $scoped = false): array {
+        return [
+            'name' => $name, 'permissions' => $permissions, 'scoped' => $scoped,
+            'created_at' => self::NOW, 'updated_at' => self::NOW,
+        ];
+    }
+
+    // :: STRING, [STRING] -> ARRAY
+    // One group record. The id is left to storage — CTGMemoryGroupStorage
+    // assigns a counter from 1 in seeding order, so seeding in doc order
+    // reproduces the doc's ids.
+    public static function groupRecord(string $name, array $roles = []): array {
+        return [
+            'name' => $name, 'roles' => $roles,
+            'created_at' => self::NOW, 'updated_at' => self::NOW,
+        ];
+    }
+
+    // :: STRING, ?STRING -> ARRAY
+    // One registry record; the id is storage-assigned unless one is given
+    public static function permissionRecord(string $name, ?string $id = null): array {
+        return [
+            'id' => $id ?? '', 'name' => $name,
+            'created_at' => self::NOW, 'updated_at' => self::NOW,
+        ];
+    }
+
+    // :: {roles?:[ARRAY], groups?:[ARRAY], permissions?:[ARRAY]} -> ARRAY
+    // The three RBAC storages and a CTGPermissionService over them. The
+    // resolution and predicate cases are stated against the service
+    // directly and need nothing else in the world.
+    public static function permissionWorld(array $options = []): array {
+        $roles       = CTGMemoryRoleStorage::init(['records' => $options['roles'] ?? []]);
+        $groups      = CTGMemoryGroupStorage::init(['records' => $options['groups'] ?? []]);
+        $permissions = CTGMemoryPermissionStorage::init([
+            'roles' => $roles, 'records' => $options['permissions'] ?? [],
+        ]);
+        return [
+            'roles' => $roles, 'groups' => $groups, 'permissions' => $permissions,
+            'service' => CTGPermissionService::init([
+                'roles' => $roles, 'groups' => $groups, 'permissions' => $permissions,
+            ]),
+        ];
+    }
+
+    // :: ARRAY -> ARRAY
+    // The bound world with CTGAdminOps built over it, under 'admin_ops'
+    public static function adminWorld(array $options = []): array {
+        $world = self::world($options);
+        $world['admin_ops'] = self::adminOps($world);
+        return $world;
+    }
+
+    // :: ARRAY, ?[STRING] -> ARRAY
+    // Arms every contract method on every storage double present in the
+    // subject to throw, so "with every storage double configured to
+    // throw on any method" is one call. Returns the same array.
+    // NOTE: an armed call is COUNTED before it throws, so a case can
+    //       still assert that nothing was reached.
+    public static function armAll(array $world, ?array $only = null): array {
+        foreach (self::STORAGE_METHODS as $binding => $methods) {
+            if ($only !== null && !in_array($binding, $only, true)) {
+                continue;
+            }
+            if (!isset($world[$binding])) {
+                continue;
+            }
+            foreach ($methods as $method) {
+                $world[$binding]->throwOn($method);
+            }
+        }
+        return $world;
+    }
+
+    // :: ARRAY -> [ARRAY]
+    // Every stored role, for the "scan every stored role" assertions
+    public static function allRoles(array $world): array {
+        return $world['roles']->list();
+    }
+
+    // :: ARRAY -> [ARRAY]
+    // Every stored group, for the "scan every stored group" assertions
+    public static function allGroups(array $world): array {
+        return $world['groups']->list();
     }
 
 }
