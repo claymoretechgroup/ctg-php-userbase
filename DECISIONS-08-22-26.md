@@ -2018,3 +2018,235 @@ fully green.
 **No test in this batch is believed to be wrong.** The one place a test
 and the spec's letter disagreed — the empty signature segment — is the
 first entry above, and the design doc settles it in the test's favour.
+
+---
+
+Judgment calls made implementing **batch 2** — `CTGAuthOps` and
+`CTGAdminOps`. Same shape: context, choice, why. Nothing under `tests/`
+was touched.
+
+### The shared configuration validation and the password policy are one implementation, reached through two public statics on `CTGAuthOps`
+
+**Context.** The spec says both operation classes consume the **same**
+map and validate it "identically, so a value can never mean two things"
+([JC-17]). `CTGAdminOps` also needs the password policy (`bootstrapAdmin`
+and `adminCreateUser` both apply it) and the email rule. The Class
+Inventory declares neither as a member of either class.
+
+**Choice.** `CTGAuthOps::validateSharedConfig(array): array` and
+`CTGAuthOps::compositionPattern(string): string` are **public statics**,
+called from `CTGAdminOps`'s constructor and password check. The email
+rule and the profile projection are duplicated privately in
+`CTGAdminOps`, because each is six lines and neither has a
+configuration to keep in step.
+
+**Why.** "Validated identically" is a property that only one
+implementation can guarantee; two copies of a twelve-branch scalar
+validator is where the two classes drift. The alternative — routing the
+check through the bound `auth_operations` instance — does not work,
+because `CTGAdminOps` validates its own map **in its constructor**,
+before it has looked at any binding, and an operation class that
+delegated its eager validation to a sibling would not fail at
+construction when the sibling was the thing left unbound. **For the
+spec owner:** the Class Inventory should either declare these two
+statics on `CTGAuthOps` or say which class owns the shared validator.
+
+### `auth_operations` is consumed for exactly one thing: `checkAttempt`
+
+The one binding that crosses between the classes is used by
+`bootstrapAdmin` step 2 — `$this->_auth->checkAttempt("bootstrap")` —
+and nowhere else. That is the only design-doc step in the
+administration table that reaches an Auth Flows operation, and
+`checkAttempt` is the one Auth Flows method whose signature is
+positional and public. Every other administration operation is
+self-contained.
+
+### The reuse-path dispatch is wrapped so a mailer failure cannot change the error
+
+**Context.** Refresh and Logout's case "with the mailer configured to
+throw, the reuse rejection still carries both detail values and the
+chain is still revoked" arms `CTGRecordingMailer::throwOnSend` and
+expects `REFRESH_TOKEN_REUSED` to reach the caller unchanged. The doc
+gives no explicit instruction about a throwing mailer on that path.
+
+**Choice.** The `REFRESH_REUSE_DETECTED` dispatch inside `refresh`'s
+catch frame is wrapped in `try { … } catch (\Throwable) {}`. Nothing
+else in the library swallows a mail failure.
+
+**Why.** It is the same argument the doc makes one line earlier for the
+null owner: "a notification with nowhere to go must not turn a detected
+theft into a fatal error … the chain is already revoked, the caller must
+still receive `REFRESH_TOKEN_REUSED`". A mailer that throws is a
+notification with nowhere to go. The guard is scoped to that one
+dispatch, so every other flow still fails loudly if its mailer does.
+
+### `listPermissions` swallows a registry read failure; nothing else does
+
+**Context.** The doc's Permission Registry case is "`listPermissions`
+with permission storage configured to throw — the reserved entries still
+resolve", and the suite binds it literally (see `## Tests`, "Doc/spec
+conflict"). The PHP spec gives `listPermissions` no catch, and RQ-4
+confirms storage failures propagate.
+
+**Choice.** `listPermissions` reads the registry through a private
+`_registeredPermissions()`, which returns `[]` when the port throws a
+non-`CTGUserbaseError` throwable and re-throws a `CTGUserbaseError`
+unchanged. The reserved twenty-two are assembled without any storage
+read and come back either way.
+
+**Why.** The design doc is the sole behavioral authority and the
+sentence states an outcome. The catch is one method wide and cannot
+reach `listRoles`, `adminListUsers` or any other listing. **Flagged for
+the spec owner**, as `## Tests` already flags it: either the spec should
+say `listPermissions` degrades to the reserved catalogue, or the doc's
+sentence should be restated.
+
+### `adminUpdateUser`'s forbidden-key check runs after the two-stage check, not before
+
+The doc's step order is 0 (permission), 1 (load plus stage two), 2 (only
+three fields are updatable). Implemented in that order, so a caller with
+no authority learns nothing about which keys the operation would have
+refused — and the Scoped Authority case that arms every storage double
+and calls all eight target-ful operations sees no read at all.
+
+### `bootstrapAdmin` records the successful attempt after the insert, not before
+
+Step 8 reads "record a successful attempt and return the profile". The
+record is written after `users.insert` so that a storage failure during
+the insert does not leave a success on the attempt ledger that would
+clear the delay for the next caller. No case observes the order.
+
+### Membership is written as a plain list; the ascending order is the storage boundary's
+
+`addGroupMember` appends and `removeGroupMember` filters and re-indexes,
+exactly as the spec's snippet does. Neither sorts: "ascending by id" is
+a property of what `UserStorage` returns (JC-19 and
+`CTGMemoryUserStorage::_assemble`), and sorting in the operation would
+put the same rule in two places with only one of them tested.
+
+### The `updateGroup` union is deduplicated by first occurrence
+
+`array_values(array_unique(array_merge(current, submitted), SORT_STRING))`
+— a role named in both halves is checked once rather than twice. The
+gate is a conjunction, so this is not observable; it is written this way
+so the loop reads as "every name whose delegability this edit depends
+on".
+
+### Tests believed wrong, with the reason each is unsatisfiable
+
+Four pipelines in the batch-2 target files are red, and none of them is
+red because of an implementation choice this batch could make
+differently.
+
+1. **`CTGMFAVerifyTest` — "Valid mfa_token, five wrong codes".** The
+   pipeline advances the fixed clock by `attempt_retry_delay` (900s)
+   between submissions so each is evaluated, per the conflict recorded
+   in `## Tests`. But the challenge token's own life is
+   `mfa_pending_ttl` (300s) plus `leeway_seconds` (30s), so the **second**
+   submission, at `T + 900`, is already `TOKEN_EXPIRED` —
+   `verifyMFA` step 2 verifies the token before step 3's attempt check
+   and before step 8's failure counter. The case as written needs five
+   evaluated submissions inside a 330-second window while the attempt
+   policy allows three, and the two cannot both hold. **The doc-level
+   fix** is either to raise `mfa_pending_ttl` for this one pipeline's
+   world (`Fixture::world(['config' => ['mfa_pending_ttl' => 10000]])`),
+   or to configure `attempt_free_failures: 5` and leave the clock still.
+   The JTI cap itself is already pinned at storage level by batch 1's
+   `CTGSingleUseJTITest`.
+
+2. **`CTGAttemptDelayTest` — "A successful login resets the counter"**,
+   and 3. **`CTGAttemptDelayTest` — "refresh after twenty failed
+   logins … login itself is still throttled at that moment".** Both
+   place failures at the **same clock value as a preceding success**,
+   and `CTGMemoryLoginAttemptStorage::countFailuresSince` skips every
+   attempt whose `created_at` is `<= lastSuccess`. That `<=` is the
+   design doc's own wording — "counts only failures **more recent than**
+   the identifier's last success" — and it is *required* by two other
+   pipelines that pass (`CTGAttemptDelayTest`'s "A completed
+   resetPassword likewise resets the counter" and `CTGPasswordResetTest`'s
+   "resetPassword resets the attempt counter for that account"), both of
+   which put the failures and the success at the same instant in the
+   *other* order and expect the count to be zero. A timestamp-keyed
+   ledger cannot distinguish the two orders at one second's resolution,
+   so the four cases are mutually inconsistent as written. **The fix** is
+   in the two failing pipelines: advance the fixed clock by one second
+   between the success and the failures that follow it. No
+   implementation choice satisfies all four.
+
+4. **`CTGBootstrapAdminTest` — "The created administrator can
+   immediately login without verifying their email".** Its closing
+   assertion is `eventNames($mailer) === []`, which is a statement about
+   *verification* mail but is written over the whole mailer log. The
+   login that precedes it is the account's first, from a device no
+   active refresh token matches, so `startSession` dispatches
+   `NEW_DEVICE_LOGIN` — which `CTGLoginTest` and
+   `CTGSessionStartRenewalTest` both require, the latter explicitly for
+   "the very first startSession for a user with no tokens at all". **The
+   fix** is to assert the absence of `EMAIL_VERIFICATION` rather than the
+   emptiness of the log.
+
+`CTGRefreshLogoutTest`'s last pipeline — "The 401 response for a reuse
+rejection contains no `details` field" — is also red, and is not a wrong
+test: it reaches `CTGUserbaseHTTP::toHTTPError` through
+`Fixture::http()`, which is **batch 4**'s class. `## Tests` records that
+this one case was deliberately bound in batch 2's file because the doc
+states it there.
+
+### Batch 2's target files, and what is still red in them
+
+| File | Green | Red |
+|------|-------|-----|
+| `CTGEagerConstructionTest` | 25 | 0 |
+| `CTGReservedRolesTest` | 8 | 0 |
+| `CTGScopedResolutionTest` | 11 | 0 |
+| `CTGRegistrationTest` | 10 | 0 |
+| `CTGPasswordPolicyTest` | 15 | 0 |
+| `CTGEmailVerificationTest` | 3 | 0 |
+| `CTGLoginTest` | 11 | 0 |
+| `CTGAttemptDelayTest` | 13 | 2 (entries 2 and 3 above) |
+| `CTGMFAVerifyTest` | 10 | 1 (entry 1 above) |
+| `CTGSessionStartRenewalTest` | 7 | 0 |
+| `CTGRefreshLogoutTest` | 16 | 1 (the endpoint case, batch 4) |
+| `CTGMFASetupTest` | 12 | 0 |
+| `CTGPasswordResetTest` | 20 | 0 |
+| `CTGPasswordChangeTest` | 5 | 0 |
+| `CTGSessionManagementTest` | 6 | 0 |
+| `CTGEmailChangeTest` | 14 | 0 |
+| `CTGProfileTest` | 11 | 0 |
+| `CTGRoleCRUDTest` | 32 | 0 |
+| `CTGRoleDeletionCascadeTest` | 14 | 0 |
+| `CTGSubsetRuleTest` | 15 | 0 |
+| `CTGGroupCRUDTest` | 26 | 0 |
+| `CTGGroupDeletionCascadeTest` | 11 | 0 |
+| `CTGGroupMembershipTest` | 13 | 0 |
+| `CTGScopedAuthorityTest` | 24 | 0 |
+| `CTGPermissionRegistryTest` | 15 | 0 |
+| `CTGPermissionCascadesTest` | 8 | 0 |
+| `CTGRegistryCompositionTest` | 6 | 0 |
+| `CTGPermissionLifecycleTest` | 5 | 0 |
+| `CTGBootstrapAdminTest` | 8 | 1 (entry 4 above) |
+| `CTGAdminUsersTest` | 22 | 0 |
+| `CTGUnknownStatusTest` | 10 | 0 |
+| `CTGZeroRolesTest` | 15 | 0 |
+
+**Suite totals.** 421 green and 5 red across the 32 target files;
+**600/791 pipelines, 0 aborted** across the whole suite under
+`cd staging && make test`, up from 212/791 at the start of the batch.
+Batch 1's twelve fully-green files are still fully green, and the 186
+pipelines still red outside the target set are the endpoint files
+(batch 4's `CTGUserbaseHTTP` and the producer classes) and the staging
+files (the nine `CTGMySQL*Storage` classes), neither of which this batch
+implements.
+
+**Release gates.** Gate 9: `grep -c scoped_permissions
+src/Services/CTGAuthOps.php` is **0**; the only hits in `src/` are
+`CTGPermissionService`'s predicates, `CTGJWTService`'s claim and grant
+key lists, `CTGFixedGrants`, and the **two** in `CTGAdminOps`, which are
+`adminListUsers`'s and `listGroups`'s filtered branches. Gate 10: every
+write to `users.roles`, `users.group_ids`, `roles.permissions`,
+`roles.scoped` and `user_groups.roles` in `CTGAdminOps` sits below a
+`mayGrant` / `mayDelegateRole` / `mayDelegateGroup` call — the two
+exemptions are `bootstrapAdmin`'s `roles: ["admin"]` and `register`'s
+`roles: ["user"]`, both fixed in code with `group_ids: []`. `CTGAuthOps`
+writes neither `roles` nor `group_ids` anywhere outside `register`'s
+insert.
