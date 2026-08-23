@@ -3418,3 +3418,158 @@ re-run: the eager-evaluation grep returns nothing, and no pipeline
 carries a duplicate stage or assert label.
 
 Ready to hand back. api-server 2.1 (ruling 7) can proceed.
+
+---
+
+# Rebind to api-server 2.1 (2026-08-23)
+
+Ruling 7's follow-on, applied. `ctg-php-api-server` 2.1.0 (tag `2.1.0`,
+commit `0c6a082`) added `CTGServerError::unauthenticated($message,
+$headers)` and the **string result form** it alone produces, read back
+through `isStringResult()`. That is the one thing the 2.0 binding was
+still working around, and it removes the whole
+returned-`CTGResponse::initRaw()` arrangement recorded above under
+`## Spec rebind to api-server 2.0`.
+
+**Result:** `CTGUserbaseHTTP::failure()` throws for every failure shape,
+its return type is `never`, and the package contains no `initRaw` call.
+The emitted bytes did not change — verified twice, once through the
+suite's seam-capturing server and once against a live staging deployment
+(below).
+
+### The vendored copy is not a tracked artifact, and there was no constraint to bump
+
+**Context.** Step 1 of the brief asked for a re-copy of the library into
+`lib/ctg-php-api-server` and a `composer.json` constraint bump to `^2.1`.
+
+**Choice.** The copy was refreshed (`rsync -a --delete`, excluding
+`.git`, `vendor`, `staging`, `lib`, `.claude`) and it changed nothing
+git can see: `lib/` is in `.gitignore`, and `composer.json` carries **no
+`ctg/php-api-server` require entry at all** — the library is reached
+through the PSR-4 map (`"CTG\\APIServer\\": "lib/ctg-php-api-server/src/"`),
+not through composer resolution. So the only place a constraint exists
+is the spec's Dependencies table, and that is where `^2.0` → `^2.1`
+happened, alongside the tag and commit pin.
+
+**Why it matters.** There is no first commit in this batch, and that is
+not an omission. The suite was run against the refreshed copy **before**
+any code or spec change and came back **830/830, 3440 results, 0 failed,
+0 errored** — which is the confirmation the brief asked for that 2.1.0
+is additive over 2.0.0 for this consumer.
+
+### `failure()` returns `never`, not `CTGResponse`
+
+**Context.** Once both envelope shapes throw, the declared return type
+is a free choice: `never`, or the old `CTGResponse` kept as a lie for
+the 41 `return $http->failure($e);` call sites.
+
+**Choice.** `never`. The 41 call sites are unchanged — `return` in front
+of a `never` call is valid PHP and the expression never completes, so the
+enclosing closure's `: CTGResponse` is never violated.
+
+**Why.** `never` is the honest signature and PHP enforces it against the
+body: a future edit that adds a non-throwing path is a compile error
+rather than a silently returned `null`. Keeping `CTGResponse` would have
+made the type a comment. The `return` keyword stays at the call sites
+because removing it from 41 catch blocks would break the visual symmetry
+with `return $http->success(...)` for no behavioral gain, and the spec
+now names it as dead syntax so nobody reads it as a live path.
+
+### `toHTTPError` is untouched, and the branch is on shape rather than status
+
+**Context.** The brief's phrasing ("`toHTTPError` produces
+`CTGServerError`") could be read as moving the mapping itself onto the
+api-server type.
+
+**Choice.** It was not moved. `toHTTPError` still returns
+`{status, envelope}` with the envelope a `STRING` for the thirteen
+authentication types and a `MAP` for everything else. `failure()` reads
+that and throws.
+
+**Why.** `toHTTPError` is the **design doc's** function, asserted
+directly by conformance cases in both `expose` settings; changing its
+return type would be a design-doc deviation to achieve nothing the
+emission boundary cannot do. The branch inside `failure()` is
+`!is_array($envelope)` and not `$status === 401`, because the shape is
+what the decision is about — and the two cannot disagree anyway, since
+the mapping's status for that family is 401 and `unauthenticated()`
+hard-codes 401.
+
+### The `Content-Type` filter was deleted rather than kept as belt-and-braces
+
+**Context.** The 2.0 `failure()` stripped any caller-supplied
+`Content-Type` out of `$headers` before handing the map to `initRaw`.
+
+**Choice.** Deleted.
+
+**Why.** It existed for one reason: `initRaw` defines no content type, so
+`content-type` never entered the lifecycle's `_automaticHeaders` and a
+caller's value would have won. On the thrown path `_sendFailure` emits
+the type and records the name, so a colliding header is skipped by
+api-server's own unified collision rule. Keeping the filter would have
+duplicated a rule the library it delegates to already enforces, in the
+one place a reader would then have to check twice.
+
+### No existing pipeline asserted the mechanism, so none had to change
+
+**Context.** Step 3 asked for the pipelines that asserted the
+returned-`initRaw` mechanics to be rewritten against the thrown form.
+
+**Finding.** There were none. `grep -rn initRaw tests/` returns nothing,
+and no test calls `failure()` at all. Every endpoint case reads the
+response back through `CTGUserbaseTestServer`'s `_sendStatus` /
+`_sendHeader` / `_appendHeader` / `_sendBody` overrides — it asserts the
+wire, not how the wire was produced. That is why all 830 pre-existing
+pipelines passed the rebind unchanged, and it is the strongest available
+statement that the bytes are the same.
+
+**Added instead:** four pipelines in `tests/CTGEndpointMappingTest.php`
+at the emission boundary — the 401 family throws a `CTGServerError` whose
+`isStringResult()` is true and whose `toResult()` is the message under
+either exposure setting; all thirteen authentication types and no others
+carry that form, and every string-form error is a 401 while no map-form
+one is; a map-shaped failure still throws the map with the
+present-or-absent `details` rule intact; and the clearing `Set-Cookie`
+rides the thrown error's header map.
+
+### Live wire-byte confirmation
+
+The staging container was wired with a full deployment environment (a
+local `staging/docker-compose.override.yml`, since removed) and the
+`/auth/refresh` chain driven for real: bootstrap an admin, log in, rotate
+the refresh cookie, replay the parent. The three-request chain was run
+**twice** — once with `src/Endpoints/CTGUserbaseHTTP.php` checked out at
+the pre-rebind commit and once at the rebind commit — and the responses
+diffed with only `Date` and `X-Powered-By` filtered out. **Identical**,
+header order and `Content-Length` included:
+
+```
+HTTP/1.1 401 Unauthorized
+Access-Control-Allow-Origin: https://app.example.com
+Vary: Origin
+Access-Control-Allow-Credentials: true
+Set-Cookie: refresh_token=; Max-Age=0; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Content-Length: 57
+Content-Type: application/json; charset=utf-8
+
+{"success":false,"result":"Authorization token required"}
+```
+
+`/auth/refresh` with no cookie emits the same 57 bytes without the
+`Set-Cookie` line, and `GET /me` with no bearer token — the lifecycle's
+own step-6 401, which 2.1 rebuilt on the same factory — emits the same
+body. One envelope, one definition, three producers, as the spec now
+says. A map-shaped failure was checked in the same session and is
+unchanged: `GET /admin/user?id=<absent>` answers 404
+`{"success":false,"result":{"type":"USER_NOT_FOUND","message":"Resource not found"}}`.
+
+**Note for whoever runs staging next:** the MySQL volume now holds a
+bootstrapped admin (`admin@example.com`) from that exercise. The suite is
+unaffected — it was re-run afterwards and is green — but a fresh
+`make reset` is the way to clear it.
+
+### Final state
+
+**834/834 pipelines, 3464 results, 0 failed, 0 errored, 0 aborted,
+70/70 files**, via `cd staging && make test` — the 830 that existed
+before the rebind, all passing unchanged, plus the four added here.
