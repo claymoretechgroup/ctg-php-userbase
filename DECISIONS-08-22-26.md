@@ -3266,3 +3266,155 @@ into MySQL:
 - `POST /auth/logout.php` emits that header **byte for byte**.
 - The seeded refresh record carried `revoked_at` afterwards:
   `confirmEmailChange` spared nothing, in a real request.
+
+---
+
+## Re-review (2026-08-23)
+
+Independent review of the six ruling commits (`833b56f..296d56e`, `src/`
+`public/` `bootstrap.php` `schema/`) against `docs/spec.md` revision
+2026-08-23 and design doc `7d273cf`. Reading plus throwaway probes run
+against the staging container — real MySQL, real storages, including two
+overlapping PDO transactions on separate connections. The probes were
+deleted afterwards and the database left empty.
+
+**Verdict: one defect, cosmetic; three test gaps, filled. The ruling
+surfaces are correct and, where they fail, they fail closed.**
+
+### What the probes established
+
+**Session identity.** `sessionOfActor` checks the owner, not only the
+`jti`: an actor whose `sub` is one account and whose `jti` names a
+refresh record belonging to another resolves to `null`, so
+`revokeOtherSessions` spares nothing of the caller's own and leaves the
+other account's session untouched. Rotation binds the successor and does
+**not** unbind the predecessor, which is safe in every direction: a
+replayed pre-rotation access token resolves the *revoked* predecessor, so
+every consumer spares a dead record and therefore spares nothing live.
+`changePassword` with an unbindable `jti` revokes everything and returns
+`password_changed` — it does not throw, which is the specified answer.
+`access_jti` is a plain index (`Non_unique = 1`): two records can carry
+one value, a re-bind is an ordinary UPDATE, and no write can fail on it.
+`revokeSession` still checks `user_id` against `actor.sub` and still
+throws `SESSION_NOT_OWNED`.
+
+**Conditional writes.** Sequentially, `markUsed` and `markConsumed`
+return 1 then 0, and 0 for an id or jti naming nothing; the winner's
+timestamp survives. Under two overlapping transactions on two
+connections, the second `UPDATE … AND <col> IS NULL` **blocked for the
+2.01s the first held the row and then returned 0** — no deadlock, no
+double success, and the committed timestamp is the first caller's. Both
+tables. `forceUnchanged()` exists only on the two doubles in
+`CTG\Userbase\Testing`; it is on no interface and no MySQL binding, so it
+cannot be reached from a production wiring.
+
+**Wire-type collapse.** Driving every one of the 44 `MAPPING` keys
+through `toHTTPError`, exactly one envelope type differs from its
+internal type: `SESSION_NOT_OWNED → SESSION_NOT_FOUND`. The two
+envelopes are byte-identical, the thrown error still carries
+`SESSION_NOT_OWNED`, no collapse target is itself a collapse key, and
+with `expose_error_details` true the envelope — `details` included —
+never contains the string `SESSION_NOT_OWNED`. `failure()` applies the
+map, since it emits `$envelope['type']`.
+
+**register parity.** On all four branches — fresh, pending resend, active
+collision, locked collision — the bound hasher records exactly **one**
+`hash` invocation, and on the three collision branches the existing user
+row is byte-identical before and after.
+
+**`name` at 255.** Accepted at 255 and rejected at 256 through all four
+writers; `null` still clears where the doc allows it; the 422 the mapping
+promises is what comes out. Measured in code points: 255 four-octet
+characters are accepted and stored, and a 128-grapheme string of 256 code
+points is rejected. Against the real column, that name reads back as
+`CHAR_LENGTH` 255 / `OCTET_LENGTH` 1020 — the column counts characters,
+so the rule counting characters is the one that tracks it.
+
+**Storage clock.** `grep -rn '\btime()' src/Storage/` is empty, as are
+`microtime`, `date(` and `new DateTime`; the only `time()` in `src/` is
+`CTGSystemClock`. `bootstrap.php` constructs one `CTGSystemClock` and
+passes that same instance to all nine storages and to all five services.
+
+**Spec conformance.** The four amended statement texts match the spec's
+storage-notes table verbatim; `sessionOfActor` matches the spec's code
+block line for line; the 28 producer class names in the spec's route
+table are exactly the 28 endpoint classes on disk and the 28 files under
+`public/`.
+
+### The one defect, fixed
+
+**`bootstrap.php` passed `clock` to `CTGPasswordHasher::init`.** Ruling 3
+binds the clock to the nine **storages**; `CTGPasswordHasher`'s declared
+construction shape is `{random, algo?, options?}` and it reads no clock.
+The key was silently ignored, so nothing misbehaved — but the line
+declares a dependency the class does not have, and the spec's Engine
+Bindings section now states that map explicitly. Removed, with a comment
+saying why the hasher is not on the storage list.
+
+### Three test gaps, filled — 826 → 830 pipelines
+
+1. **`sessionOfActor`'s ownership check had no case.** Every existing
+   case exercised a `jti` that names the caller's own record or names
+   nothing; deleting the `user_id` comparison would have left the suite
+   green. `CTGSessionManagementTest` now presents one user's claims
+   carrying another user's session `jti` and asserts the resolve is
+   `null`, that the `jti` nonetheless names a real record (so the `null`
+   is the ownership check and not a missing binding), that the caller
+   loses all three of their own sessions, and that the other account's is
+   untouched.
+2. **The stale-binding consequence had no case.** `CTGSessionStartRenewalTest`
+   pins that `findByAccessJTI` on a pre-rotation `jti` no longer names
+   the live record, but nothing pinned what an operation then does.
+   `CTGSessionManagementTest` now rotates one chain and presents the
+   pre-rotation access token to `revokeOtherSessions`: the stale `jti`
+   still resolves, the record it resolves is the revoked predecessor, and
+   nothing is left active.
+3. **The name rule had no multibyte case.** All four writers were pinned
+   at 255 and 256 *ASCII* characters, so `strlen` in place of `mb_strlen`
+   would have passed every one. `CTGProfileTest` now uses 255 and 256
+   four-octet characters, asserting 255 code points and 1020 octets
+   stored, and `CTGStagingUserStorageTest` pins the same value through the
+   real `VARCHAR(255)` column — which is what ties the operation's unit of
+   measure to the column's.
+
+### Logged, not fixed
+
+- **Doc/spec:** the "wire type" rule is applied to one pair, but the same
+  shape — a deliberately uniform client message with a discriminating
+  `type` — exists in two other families the doc assigns "the error's own
+  type": the 422 token family (`RESET_TOKEN_UNKNOWN` /
+  `RESET_TOKEN_EXPIRED` / `RESET_TOKEN_USED` / `VERIFICATION_TOKEN_*`)
+  and the 403 code family (`TOTP_CODE_INVALID` / `TOTP_CODE_REPLAYED` /
+  `RECOVERY_CODE_INVALID` / `RECOVERY_CODE_ALREADY_USED`). In both, the
+  `type` tells a caller whether the value it presented was *real but
+  spent* rather than merely wrong. The doc is internally consistent —
+  it says the generic message exists so the mapping "never becomes an
+  oracle for anything the error type does not already reveal", which
+  concedes the type as the authority — and both oracles are behind an
+  unguessable 32-octet token or a known-valid TOTP code, so the exposure
+  is small. Raised for the spec owner as a question, not filed as a bug.
+- **Spec precision:** the Session Identity table's "with a record: the
+  caller's chain survives" row is true for a live binding and misleading
+  for a stale one, where the record resolved is a revoked predecessor and
+  nothing live is spared. The behaviour is correct and fail-closed; the
+  sentence describes only the common case. Worth a clause.
+- **Not a defect:** `findByAccessJTI` is `… LIMIT 1` with no `ORDER BY`,
+  and the memory double returns the first match in insertion order. The
+  two could disagree only if one `jti` were bound to two records, which
+  no library caller can arrange — `bindAccessJTI` is called once per
+  record, from the only two operations that issue an access token.
+- **Not a regression:** `requireName` casts with `(string)`, so a
+  non-string `name` reaching the core directly is coerced rather than
+  rejected. `updateProfile` and `adminUpdateUser` did the same before
+  this batch; `register` did not (it stored the raw value), so the batch
+  made the four writers consistent rather than introducing the cast. The
+  endpoint layer bounds the type with `CTGValidator::string()`.
+
+### Final state
+
+**830/830 pipelines, 3440 results, 0 failed, 0 errored, 0 aborted,
+70/70 files**, via `cd staging && make test`. The mechanical checks were
+re-run: the eager-evaluation grep returns nothing, and no pipeline
+carries a duplicate stage or assert label.
+
+Ready to hand back. api-server 2.1 (ruling 7) can proceed.
