@@ -562,4 +562,71 @@ final class CTGUserbaseFixture {
         return $world['groups']->list();
     }
 
+    /* Batch 4 — endpoint layer helpers */
+
+    // :: ARRAY, ARRAY, STRING, ?INT -> STRING
+    // A signed access token for the endpoint suite, issued through the
+    // world's own CTGJWTService so it verifies under the same verifier the
+    // server is configured with.
+    // NOTE: `parts` takes sub plus the three GRANTS lists; every absent
+    //       list defaults to [], per the Three List Claims rule
+    public static function accessToken(
+        array   $world,
+        array   $parts = [],
+        string  $scope = 'full',
+        ?int    $ttl = null
+    ): string {
+        $grants = CTGFixedGrants::init()->grants([
+            'permissions'        => $parts['permissions'] ?? [],
+            'scoped_permissions' => $parts['scoped_permissions'] ?? [],
+            'group_ids'          => $parts['group_ids'] ?? [],
+        ]);
+        return $world['jwt']->issue(
+            $parts['sub'] ?? 'u1',
+            $grants,
+            $scope,
+            $ttl ?? ($scope === 'mfa_pending'
+                ? self::SCALARS['mfa_pending_ttl']
+                : self::SCALARS['access_ttl'])
+        )['token'];
+    }
+
+    // :: ARRAY, ARRAY -> STRING
+    // A token carrying the six reserved `user` permissions — what a
+    // logged-in self-service caller actually holds
+    public static function userToken(array $world, array $parts = []): string {
+        return self::accessToken($world, array_merge(
+            ['permissions' => self::USER_PERMISSIONS],
+            $parts
+        ));
+    }
+
+    // :: ARRAY, ARRAY -> STRING
+    // A token carrying all sixteen reserved `admin` permissions globally
+    public static function adminToken(array $world, array $parts = []): string {
+        return self::accessToken($world, array_merge(
+            ['permissions' => self::ADMIN_PERMISSIONS],
+            $parts
+        ));
+    }
+
+    // :: ARRAY, [STRING], ARRAY -> STRING
+    // An administrator token holding every reserved `admin` permission
+    // EXCEPT the named ones — the shape every 403 case needs
+    public static function adminTokenWithout(array $world, array $permissions, array $parts = []): string {
+        return self::accessToken($world, array_merge([
+            'permissions' => array_values(array_filter(
+                self::ADMIN_PERMISSIONS,
+                static fn(string $one): bool => !in_array($one, $permissions, true)
+            )),
+        ], $parts));
+    }
+
+    // :: VOID -> STRING
+    // A token-shaped string that is not a token — three dot-separated
+    // segments, so the failure is verification and not a missing header
+    public static function garbageToken(): string {
+        return 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.not-a-signature';
+    }
+
 }
