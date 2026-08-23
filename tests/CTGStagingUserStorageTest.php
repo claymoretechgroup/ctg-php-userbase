@@ -418,4 +418,21 @@ $pipelines[] = CTGStagingTest::init('a status the library does not recognize is 
     ->assert('and the column itself still holds it', fn(CTGTestState $state) => $state->getSubject()['stored'], CTGTestPredicates::equals('quarantined'))
     ;
 
+/* ── the name column is 255 CHARACTERS, not 255 octets ────────────── */
+
+$pipelines[] = CTGStagingTest::init('users.name holds 255 four-octet characters — 1020 octets — whole and untruncated: the operation-level rule counts code points because that is what VARCHAR(255) under utf8mb4 counts, and this is the case that ties the two together')
+    ->stage('store a name of 255 four-octet characters and read the column back', function (CTGTestState $state) use ($usSeed) {
+            $world = Staging::storages();
+            $world['name'] = str_repeat("\u{1F600}", 255);
+            $world['id']   = $usSeed($world, ['name' => $world['name']]);
+            $world['read']   = $world['users']->findById($world['id'])['name'];
+            $world['chars']  = (int) Staging::scalar('SELECT CHAR_LENGTH(name) FROM users WHERE id = ?', [$world['id']]);
+            $world['octets'] = (int) Staging::scalar('SELECT OCTET_LENGTH(name) FROM users WHERE id = ?', [$world['id']]);
+            return $world;
+        })
+    ->assert('the storage returns the name unchanged', fn(CTGTestState $state) => $state->getSubject()['read'] === $state->getSubject()['name'], CTGTestPredicates::isTrue())
+    ->assert('the column holds 255 characters', fn(CTGTestState $state) => $state->getSubject()['chars'], CTGTestPredicates::equals(255))
+    ->assert('and 1020 octets — the column width is characters, so the rule is characters', fn(CTGTestState $state) => $state->getSubject()['octets'], CTGTestPredicates::equals(1020))
+    ;
+
 return $pipelines;

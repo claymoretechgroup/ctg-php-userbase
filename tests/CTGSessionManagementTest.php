@@ -162,4 +162,45 @@ $pipelines[] = CTGTest::init('revokeOtherSessions with an actor whose jti names 
     ->assert('and nothing is left active', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10), CTGTestPredicates::equals([]))
     ;
 
+$pipelines[] = CTGTest::init('Session Identity checks the OWNER, not just the jti — an actor whose sub is one user and whose jti names a refresh record belonging to ANOTHER account identifies no session: revokeOtherSessions spares nothing of the caller own, and the other account session is untouched')
+    ->stage('present one user claims carrying another user session jti', function (CTGTestState $state) use ($smWorld) {
+            $world = $smWorld([
+                Fixture::userRecord(['id' => 'u1', 'email' => 'alice@example.com']),
+                Fixture::userRecord(['id' => 'u2', 'email' => 'bob@example.com']),
+            ]);
+            $world['other'] = Fixture::session($world, 'u2', ['ip' => '9.9.9.9', 'user_agent' => 'Bob UA']);
+            $world['borrowed'] = array_merge(
+                $world['sessions'][0]['actor'],
+                ['jti' => $world['other']['actor']['jti']]
+            );
+            $world['resolved'] = $world['auth']->sessionOfActor($world['borrowed']);
+            $world['result']   = $world['auth']->revokeOtherSessions(['actor' => $world['borrowed']]);
+            $world['listing']  = $world['auth']->listSessions(['actor' => $world['borrowed']]);
+            return $world;
+        })
+    ->assert('sessionOfActor resolves nothing, because the record user_id is not the actor sub', fn(CTGTestState $state) => $state->getSubject()['resolved'], CTGTestPredicates::isNull())
+    ->assert('the jti does name a real record, so the null is the ownership check and not a missing binding', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->findByAccessJTI($state->getSubject()['other']['actor']['jti']), CTGTestPredicates::isNotNull())
+    ->assert('every one of the caller three sessions is revoked — nothing is spared', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::equals(['status' => 'revoked', 'count' => 3]))
+    ->assert('and the caller has nothing left active', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 20), CTGTestPredicates::equals([]))
+    ->assert('the OTHER account session was never touched', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->findById($state->getSubject()['other']['record']['id'])['revoked_at'], CTGTestPredicates::isNull())
+    ->assert('and the listing marks no summary current', fn(CTGTestState $state) => array_filter(array_column($state->getSubject()['listing'], 'current')), CTGTestPredicates::equals([]))
+    ;
+
+$pipelines[] = CTGTest::init('A STALE access token — one whose chain has since rotated — identifies the superseded record and therefore spares no LIVE session: revokeOtherSessions presented with the pre-rotation jti leaves nothing active, which is the fail-closed direction for an operation whose purpose is to end sessions')
+    ->stage('rotate one session chain, then present the pre-rotation access token', function (CTGTestState $state) use ($smWorld) {
+            $world = $smWorld();
+            $stale = $world['sessions'][0];
+            $world['renewed'] = $world['auth']->refresh([
+                'refresh_token' => $stale['token'], 'ip' => '1.1.1.1', 'user_agent' => 'UA 1',
+            ]);
+            $world['staleResolved'] = $world['auth']->sessionOfActor($stale['actor']);
+            $world['result'] = $world['auth']->revokeOtherSessions(['actor' => $stale['actor']]);
+            return $world;
+        })
+    ->assert('the stale jti still resolves a record — the binding is not unbound by rotation', fn(CTGTestState $state) => $state->getSubject()['staleResolved'], CTGTestPredicates::isNotNull())
+    ->assert('but that record is the revoked predecessor, never the live successor', fn(CTGTestState $state) => $state->getSubject()['staleResolved']['revoked_at'], CTGTestPredicates::isNotNull())
+    ->assert('so all three live sessions — the rotated successor included — are revoked', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::equals(['status' => 'revoked', 'count' => 3]))
+    ->assert('and nothing is left active', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 20), CTGTestPredicates::equals([]))
+    ;
+
 return $pipelines;

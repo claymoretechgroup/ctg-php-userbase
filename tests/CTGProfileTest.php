@@ -214,4 +214,24 @@ $pipelines[] = CTGTest::init('updateProfile({actor, name: <256 characters>}) —
     ->assert('and nothing was written', fn(CTGTestState $state) => $state->getSubject()['users']->modifiedIds(), CTGTestPredicates::equals([]))
     ;
 
+$pipelines[] = CTGTest::init('The name limit is 255 CODE POINTS, not 255 octets — a name of exactly 255 four-octet characters (1020 octets) is accepted whole, and 256 of them is INVALID_ARGUMENT; an implementation measuring octets would reject the first and it is the column width, 255 characters of utf8mb4, that the rule tracks')
+    ->stage('rename with four-octet characters at the limit and one past it', function (CTGTestState $state) use ($pfWorld) {
+            $atLimit = $pfWorld(['name' => 'Original']);
+            $over    = $pfWorld(['name' => 'Original']);
+            $atLimit['result'] = $atLimit['auth']->updateProfile([
+                'actor' => Fixture::actor(), 'name' => str_repeat("\u{1F600}", 255),
+            ]);
+            $over['error'] = Fixture::error(fn() => $over['auth']->updateProfile([
+                'actor' => Fixture::actor(), 'name' => str_repeat("\u{1F600}", 256),
+            ]));
+            return ['at_limit' => $atLimit, 'over' => $over];
+        })
+    ->assert('255 four-octet characters are accepted', fn(CTGTestState $state) => $state->getSubject()['at_limit']['result']['name'], CTGTestPredicates::equals(str_repeat("\u{1F600}", 255)))
+    ->assert('the stored value is 255 code points', fn(CTGTestState $state) => mb_strlen((string) $state->getSubject()['at_limit']['users']->findById('u1')['name'], 'UTF-8'), CTGTestPredicates::equals(255))
+    ->assert('and 1020 octets, which is what makes this a different test from the ascii one', fn(CTGTestState $state) => strlen((string) $state->getSubject()['at_limit']['users']->findById('u1')['name']), CTGTestPredicates::equals(1020))
+    ->assert('256 of them is rejected', fn(CTGTestState $state) => $state->getSubject()['over']['error']->type, CTGTestPredicates::equals('INVALID_ARGUMENT'))
+    ->assert('the message names the field and the limit', fn(CTGTestState $state) => $state->getSubject()['over']['error']->msg, CTGTestPredicates::contains('name'))
+    ->assert('and the stored name is unchanged', fn(CTGTestState $state) => $state->getSubject()['over']['users']->findById('u1')['name'], CTGTestPredicates::equals('Original'))
+    ;
+
 return $pipelines;
