@@ -2671,3 +2671,331 @@ Suite: 788/791, 0 errored, 0 aborted. The three reds are design questions for th
 
 1. **`CTGEndpointMappingTest` — SESSION_NOT_OWNED byte-identical to SESSION_NOT_FOUND** and **GROUP_NOT_FOUND byte-identical to USER_NOT_FOUND.** The design doc's Missing-Target Rule ("not permitted, never not there"; "choose the status constant across everything the caller may not see") exists to make the two cases indistinguishable to a client. api-server 2.0's open type set puts the userbase's own `type` on the wire, so the envelopes differ by type — an existence oracle through the `type` field that the status choice was meant to close. OPTIONS: (a) the wire type for the "may-not-see" family is the not-found type (SESSION_NOT_OWNED → reported as SESSION_NOT_FOUND; scoped-holder 403s likewise collapse) — doc + spec amendment, `toHTTPError` maps; (b) accept the leak and rewrite the two pipelines to compare status/message/details only. Orchestrator's recommendation: (a) — the type field is the whole channel the rule was guarding. NOT applied; user to rule.
 2. **`CTGEndpointPasswordTest` — "/me/password … the caller's session still refreshes afterwards".** `changePassword` spares `current_refresh_token`, but the refresh cookie is `Path=/auth/refresh`, so `/me/password` can never receive it; no endpoint supplies `current_refresh_token` (see batch-4 implementation entry). The doc's expectation is unsatisfiable under its own cookie-path rule. OPTIONS: (a) identify the caller's session from the access token (`jti` → refresh chain) in `changePassword` — doc + spec amendment; (b) widen the cookie path (rejected on CSRF-surface grounds by the doc); (c) drop the expectation. Orchestrator's recommendation: (a). NOT applied; user to rule.
+
+---
+
+## Review
+
+An independent implementation review of HEAD `f74cc89` — the reviewer wrote
+none of the code. Baseline on entry: **788/791**, 0 errored, 0 aborted.
+Baseline on exit: **795/798**, the same three deliberate reds, plus seven
+new pipelines in `tests/CTGReviewRegressionTest.php`. No existing assertion
+was weakened and no existing test file was edited.
+
+Everything below is either **FIXED** (with the reasoning) or **LOGGED** (a
+ruling the user or the spec owner must make). Doc and spec defects are
+logged, never edited.
+
+### FIXED — `deleteRole` deleted the registry row before it cascaded
+
+`CTGAdminOps::deleteRole` ran `roles.delete($name)` first and the two
+cascades after it. Probed with `users.removeRoleFromAll` armed to throw:
+the role row was **gone** and both the holder and the conferring group
+still carried the name. That state is not merely untidy — it re-opens the
+door the design doc's Rejected Paths table nails shut:
+
+> Re-creating a deleted role to restore its holders | **Not possible**;
+> deletion cascaded the name out of every user record
+
+Under the old order it *was* possible. Measured: after the failed cascade,
+`createRole('ops', ['users:delete'])` succeeded and `u9` — who had never
+been granted anything — resolved `users:delete` on their next token.
+
+The fix is order only: both cascades, then the row. It matches what
+`adminDeleteUser` already does and says in its own comment ("the cascade
+runs BEFORE the delete, so a failure partway through leaves the account
+present but stripped rather than absent with live credentials") and what
+`deleteGroup` already does (`removeGroupFromAll` then `delete`). `deleteRole`
+was the one of the three written the other way round. A partial cascade now
+leaves the role **present**, which resolves correctly and is reversible.
+
+Nothing in the suite asserted the order — `CTGRoleDeletionCascadeTest` and
+`CTGRoleCRUDTest` assert call *counts* (exactly one per side), which the
+reordering preserves. Three new pipelines cover it.
+
+### FIXED — Release Gate 2: the deployment template logged plaintext one-time tokens
+
+`bootstrap.php`'s default `Mailer` did `error_log(... json_encode($data))`.
+The payload of `EMAIL_VERIFICATION`, `PASSWORD_RESET_LINK`,
+`EMAIL_CHANGE_VERIFY` and `EMAIL_CHANGE_NOTICE` carries the **plaintext
+single-use token**, so a fresh deployment wrote password-reset credentials
+into the SAPI error log. Measured through the recording mailer:
+
+    PASSWORD_RESET_LINK -> user@example.com  {"token":"50f583c5…","expires_at":2800,…}
+
+Gate 2 is "no plaintext refresh token, reset token, recovery code, or TOTP
+secret is written to **any log**, error message, or response body other
+than the one result object specified for it". A log line is not that
+result object, and log files outlive the thirty-minute reset window.
+
+The default now redacts the values of `token`, `revert_token`, `secret` and
+`recovery_codes` and logs everything else. It is a template binding that
+delivers nothing either way; the `WARNING` above it now says so, and the
+new README "Deploying" section repeats it. A real `Mailer` still receives
+the whole payload, which is the carve-out the gate intends.
+
+**Nothing else leaked.** Every mail payload was walked: only the four token
+keys above and `/mfa/setup`'s `secret` carry credential material, and each
+is the design doc's specified delivery for it.
+
+### FIXED — Release Gate 1: three storage classes read the wall clock
+
+`grep` for the platform primitives returned three hits outside
+`src/Util/`:
+
+| File | Site |
+|------|------|
+| `CTGMySQLUserStorage::removeRoleFromAll` | `time()` bound to `updated_at` |
+| `CTGMySQLGroupStorage::removeRoleFromAll` | the same |
+| `CTGMySQLRecoveryCodeStorage::replaceAllForUser` | `time()` bound to `created_at` |
+
+The first two are logged above under *"`removeRoleFromAll` stamps
+`updated_at` from `time()`"*, which correctly flags the gate for the spec
+owner. **The third was not disclosed** and is the one that matters more:
+`created_at` on a recovery code is the only record of when a code set was
+issued, and a conformance run cannot control it.
+
+Gate 1 is "no code path reads a clock … other than through the
+substitutable ports … a conformance run must be able to replace every one
+of them." The three classes now take an **optional** `clock` binding
+defaulting to `CTGSystemClock::init()`. Optional, not required, because the
+construction shape `{db, random}` is what the spec fixes and what
+`CTGStagingFixture::storages()` builds — requiring a clock would break
+every caller written against the spec. `bootstrap.php` passes the real one.
+The eighth new pipeline greps `src/` and asserts the hit set outside
+`src/Util/` is empty, so the gate is now enforced mechanically rather than
+by a note.
+
+**For the spec owner:** the storages' construction shape should name
+`clock?` explicitly, or `removeRoleFromAll` should carry an `$at`
+parameter. The optional binding is the smallest change that satisfies the
+gate without contradicting the spec; it still wants blessing.
+
+### FIXED — `NAME_PATTERN` accepted a trailing newline
+
+`'/^[a-z0-9][a-z0-9_-]{0,63}$/'`. PCRE's `$` also matches immediately
+**before a final newline** unless the `D` modifier is set, so the pattern
+accepted `"editor\n"` — and `"admin\n"`, which `_rejectReservedRole`'s
+strict `in_array(…, true)` does not catch. Measured: `createRole` with
+`name: "admin\n"` succeeded and wrote a role row.
+
+It is not an escalation — `"admin\n"` resolves as itself, confers only what
+`mayGrant` allowed, and the pipe-escaped `JSON_SEARCH` cascade handles it
+correctly — but it is a validation rule that does not enforce what it
+states, in the one library where the stated rule is the contract. The
+anchor is now `\z`. `CTGUserbaseValidators::NAME_PATTERN` aliases the same
+constant, so both layers moved together. Two new pipelines cover it,
+including the 64/65-character boundary, which is unchanged.
+
+### FIXED — an over-long `User-Agent` was a 500 on `/auth/login`
+
+`refresh_tokens.user_agent` is `VARCHAR(512)` and `ip` is `VARCHAR(45)`.
+Both are filled from request headers with no length bound anywhere above
+them. The staging MySQL runs `STRICT_TRANS_TABLES` (the 8.0 default), so an
+over-long value is error 1406, which surfaces as a `CTGDBError` — not a
+`CTGUserbaseError` — falls past every endpoint's `catch`, and lands in
+api-server's generic **500**. Measured against the real storage class:
+
+    user_agent 600 chars => CTG\DB\CTGDBError: SQLSTATE[22001] … 1406 Data too long
+
+Any client sending a `User-Agent` longer than 512 octets could not log in,
+verify a second factor, or refresh — three unauthenticated paths turned
+into 500s by a header the client chooses. `CTGMySQLRefreshTokenStorage`
+now bounds both values to their column in `_columnValue`. These are the two
+values the design doc calls "opaque — never parsed, resolved or
+geolocated", so bounding them is lossless in the only sense the library
+uses them for: `_isNovelDevice`'s comparison stays exact for every value
+that fits, which is every real one.
+
+### FIXED — the deployment template's CORS wildcard guard did not fire
+
+`bootstrap.php` built `origins(array_map('trim', explode(',', $env(…))))`
+— a **list**. `CTGCORSPolicy::export()` refuses a wildcard combined with
+credentials, but its guard is `$this->_origins === '*'`, a string identity
+test, so a one-element list `['*']` slips past it. It is not exploitable:
+`_headers()` then does `in_array($origin, ['*'], true)`, which matches no
+real `Origin`, so the policy silently allows **nothing** and every browser
+call fails with no error naming the cause. `bootstrap.php` now refuses `*`
+outright at wiring time with a message saying why. Credentials are not
+negotiable here — the refresh cookie requires them.
+
+### FIXED — `README.md` said the repository was not implemented
+
+It read "currently **scaffolded, not implemented**: `src/` holds the
+directory skeleton … and nothing else", and said `make test` reports
+`Files: 0/0`. Both were true at the scaffold commit and false at `f74cc89`.
+Rewritten: a Status section stating what is implemented and what the three
+reds are, the real `make test` line, and a new **Deploying** section
+tabulating all eleven `USERBASE_*` / `DB_*` values with the two things a
+deployment must replace. The `Mailer` warning and the CORS wildcard rule
+are both stated there.
+
+### LOGGED — `register` has a timing oracle the doc does not carve out
+
+Design doc §7 requires registration's outcomes to be independent of whether
+an account exists, and states it as "same result shape, same value, same
+absence of error". It says nothing about cost. The implementation follows
+it exactly — and the fresh branch calls `hasher.hash()` while both
+collision branches do not. Measured:
+
+    hash() calls: existing-active = 0    fresh = 1
+
+With Argon2id that is tens of milliseconds, trivially separable over a few
+samples, and it makes `POST /auth/register` a working account-existence
+oracle for any address. This is the *same* attack §7 closes on `login` by
+running `verify` against `dummyHash` on the no-user branch — a symmetry the
+doc drew for login and did not draw for register.
+
+**Not fixed, because it is a doc question, not a code defect.** The cheap
+answer is for the collision branches to perform one real `hasher.hash()` of
+the submitted password and discard it; the cost is one KDF invocation on a
+path that already sends mail. The alternative reading is that registration
+is a documented carve-out and the oracle is accepted. **The user must
+rule.** `login`'s parity was verified and holds: `verify` runs once on both
+branches and `dummyHash` supplies the hash on the no-user branch.
+
+### LOGGED — `claimJTI` and `consumeOneTimeToken` are not atomic
+
+Neither the conformance suite nor the staging suite exercises concurrency,
+and two single-use ledgers are read-then-write:
+
+- `CTGTokenLifecycle::claimJTI` does `find`, then `insert` when absent,
+  then `markConsumed`. **`login` already inserts the JTI row** when it
+  issues the challenge, so the `insert` branch is not the one that runs:
+  two concurrent `/auth/mfa/verify` calls presenting the same challenge
+  both `find` a row with `consumed_at === null`, both pass the check, and
+  both `markConsumed`. One MFA challenge, two sessions.
+- `CTGTokenLifecycle::consumeOneTimeToken` has the same shape:
+  `resolveOneTimeToken` reads `used_at`, `markUsed` writes it. Two
+  concurrent `/password/reset` calls with one token both succeed.
+
+`rotateRefreshToken` is **not** affected — `uq_refresh_parent` makes exactly
+one successor survive and the loser takes the reuse path, which the spec
+calls out deliberately. The two above have no equivalent constraint.
+
+**Not fixed, because it needs a port change and therefore a spec change.**
+Closing it requires the write to be the check: `markConsumed` /
+`markUsed` become conditional (`… WHERE jti = ? AND consumed_at IS NULL`)
+and **return the affected-row count**, with the operation raising
+`MFA_TOKEN_CONSUMED` / `RESET_TOKEN_USED` on zero. Both are typed `-> VOID`
+in `Interfaces\UsedJTIStorage` and `Interfaces\OneTimeTokenStorage`.
+Recommended, but it is the spec owner's call — and the in-memory doubles
+move with it.
+
+### LOGGED — confirming the spec defect the implementers reported
+
+The `JSON_SEARCH` escape-argument placeholder was re-tested independently
+against the staging MySQL 8.0.45:
+
+    SELECT JSON_SEARCH(…, 'one', ?, ?)  =>  1210 Incorrect arguments to ESCAPE
+
+The implementers' ruling above is correct and the spec's "four bound
+values" row is wrong. The hazard it guards is also real and the guard
+works: with the literal `'|'` escape, pattern `ops|_role` matches `ops_role`
+and not `opsxrole`; unescaped, `ops_role` matches `opsxrole`. No change.
+
+### LOGGED — `INVALID_ARGUMENT`'s own message reaches the client ungated
+
+Five mapped types carry `null` as their client message, so `toHTTPError`
+substitutes `$e->msg`, and `expose_error_details` does not gate it — it
+gates `details` only. Most of those messages are fine and deliberate. Two
+name internals:
+
+    422 {"type":"INVALID_ARGUMENT","message":"CTGSodiumSecretCipher: authentication failed"}
+
+Reachability is low — `SecretCipher::decrypt` fails only on a corrupt or
+re-keyed `totp_secret_enc`, and `CTGBase32Codec::decode` is not reachable
+from request input — so this is a note, not a fix. If the class-name prefix
+is unwanted on the wire, the `Util` runtime failures are the two to
+reword. The design doc's "core errors mapped to generic client messages"
+would prefer it.
+
+### LOGGED — over-long `name` is still a 500
+
+`users.name` is `VARCHAR(255)`; `name` is validated as
+`CTGValidator::string()` with no length rule, because neither the doc nor
+the spec states one. A `PATCH /me` with a 300-character name is the same
+1406 → 500 as the `User-Agent` case. It was **not** fixed the same way:
+truncating a person's display name silently is worse than refusing it, and
+inventing a length limit is a product decision, not a review finding. The
+recommendation is a 255-character rule on the `name` validator, producing a
+400 keyed `name`. Unlike the `User-Agent` case this is authenticated and
+self-inflicted, which is why it is logged rather than patched.
+
+### Release Gates — the eleven audits
+
+| # | Gate | Result |
+|---|------|--------|
+| 1 | Clock and random only through the ports | **FAIL on entry, PASS after fix** — three `time()` sites; now enforced by a pipeline |
+| 2 | No plaintext token/code/secret in any log, message or body | **FAIL on entry, PASS after fix** — `bootstrap.php`'s default mailer. Library itself was clean |
+| 3 | JWT decoder invoked with a single-element allowlist | **PASS** — one `JWT::decode` call site, `new Key($secret, $this->_algorithm)`, and the header `alg` is compared before it |
+| 4 | `hasher.verify` on every `login`, no-user branch included | **PASS** — measured 1 call on both branches, `dummyHash` on the no-user branch, `CTGParityHasher` covers the parity |
+| 5 | Constant-time comparison everywhere it matters | **PASS** — `hash_equals` on the TOTP code, the bootstrap secret, and `listSessions`' current-session test. No `==` on credential material |
+| 6 | Refresh cookie attributes, and no plaintext refresh token in a body | **PASS** — `HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh`, `Max-Age` from the injected clock, and the clearing directive is byte-identical but for the value. No response body carries it |
+| 7 | No permission **test** consults storage | **PASS** — `hasPermission`, `hasPermissionInAnyForm`, `hasPermissionOver` read claims only; the two storage readers are `mayDelegateRole` and `mayDelegateGroup`, neither of which reads the target user |
+| 8 | Permission tested first, before any storage read | **PASS** — all twenty operations probed with an actor holding **neither list** and every storage double armed to throw: twenty `PERMISSION_DENIED`, zero throws |
+| 9 | No scoped permission satisfies a targetless check | **PASS** — `scoped_permissions` is read in `CTGPermissionService` and in exactly two places in `CTGAdminOps`, the two filtered listings. `CTGAuthOps` never reads it. Now asserted by a pipeline |
+| 10 | Every authority-moving path passes the Subset Rule | **PASS** — a scoped-only actor holding all sixteen admin permissions was driven through every widening route; every one that would place global authority is `PERMISSION_DENIED`. The two it may do (`updateGroup`, `addGroupMember` on a group it belongs to, with a **scoped** role) confer nothing it does not already hold |
+| 11 | No permission string reaches a role without `isRegistered` | **PASS** — `createRole` and `updateRole` both route `permissions` through `_requireRegisteredPermissions`, which is the only writer of a role's list besides the two registry cascades, which only remove or rename |
+
+### Token handling — what was probed and did not break
+
+`alg: none` (with and without a third segment, and mixed case) →
+`TOKEN_ALGORITHM_MISMATCH`. `RS256` header → the same. A token signed with
+keyring key `k2` but claiming `kid: k1` → `TOKEN_SIGNATURE_INVALID`. An
+absent `kid`, and a `kid` injected as an **array** → `TOKEN_KEY_UNKNOWN`
+with no type juggling. A non-active keyring entry still verifies, which is
+what rotation needs. `JWT::$leeway` and `JWT::$timestamp` were confirmed
+restored on the throwing path as well as the returning one. `extra_claims`
+rejects every reserved name and the non-numeric `nbf` the 7.x signer
+refuses.
+
+One observation, not a defect: `nbf` is not a reserved claim, so a trusted
+caller may put one in `extra_claims`, and `verify` never reads it — the
+engine's own `nbf` check is neutralized by `ENGINE_LEEWAY` and the doc's
+ordered steps do not include one. Only trusted code calls `issue`, so
+nothing untrusted reaches it, but a caller who sets `nbf` expecting it to
+be enforced will be disappointed. Worth one sentence in the doc.
+
+### Cascade ordering under a throwing storage — the other two are correct
+
+Probed alongside `deleteRole`. `deleteGroup` with `users.removeGroupFromAll`
+armed leaves the **group row present**. `adminDeleteUser` with
+`recovery_codes.deleteAllForUser` armed leaves the **user row present**,
+which is the outcome its own comment names. Both fail safe. Only
+`deleteRole` did not.
+
+### Fail-closed behaviour — confirmed, and confirmed not written
+
+An unknown stored `status` (`"quarantined"`) at login → `ACCOUNT_LOCKED`,
+`users->calls('update') === 0`, stored value unchanged. An empty `roles`
+with no group → `ACCOUNT_LOCKED`, same zero writes. `bootstrapAdmin` with a
+**locked** admin present → `ADMIN_EXISTS`: `existsWithRole` carries no
+status predicate, so locking the last administrator does not re-open the
+bootstrap. That is the right answer and it is worth pinning — the opposite
+would be a full takeover path for anyone holding `users:update`.
+
+### `permissions:create` is effectively root, and the doc says so
+
+Confirmed by probe: a holder of global `permissions:create` + `users:update`
+can grant any user the reserved `admin` role, because `mayGrant` step 1
+short-circuits on it. This is documented at length ("Why `permissions:create`
+widens it") and is intended. Flagging it only because the doc's own summary
+sentence — "**grants access to nothing**" — is true of the permission in
+isolation and misleading in combination: it grants access to nothing, and
+authority over everything. Worth a clause.
+
+### Rulings the user must make
+
+1. **`register`'s timing oracle** — close it with a discarded `hasher.hash()`
+   on the collision branches, or accept and document it as a third carve-out.
+2. **`claimJTI` / `consumeOneTimeToken` atomicity** — change the two port
+   methods to conditional writes returning a row count, or accept the
+   concurrent-use window.
+3. **The optional `clock` binding on the three storages** — bless it in the
+   spec's construction shape, or replace it with an `$at` parameter on
+   `removeRoleFromAll` and `replaceAllForUser`.
+4. **A length rule for `name`** — 255 to match the column, or leave it and
+   accept the 500.
+5. **The three pre-existing reds** — unchanged and still open, exactly as the
+   previous Arbitration entry states them.
