@@ -2514,3 +2514,124 @@ After the arbitration the three files are fully green:
 files.** The one remaining red is `CTGRefreshLogoutTest`'s closing
 pipeline, which reaches `CTGUserbaseHTTP::toHTTPError` — **batch 4's
 class, not yet written**. It is not a wrong test and needs no fix.
+
+### Batch 4: the endpoint layer's judgment calls
+
+**`totpCode()` exists and has no call site.** The spec declares
+`CTGUserbaseValidators::totpCode(int $digits)`, and the design doc's
+endpoint table types `code` as "TOTP code rule" — but Endpoint Binding
+rule 6 names `code` and `recovery_code` among the parameters that use
+`opaque()`, so that an empty submission produces the core's
+`TOTP_CODE_INVALID` rather than a parameter failure. Rule 6 is the
+narrower and later statement and it is the one implemented; `totpCode()`
+is written to the spec's signature and declared by no producer. The
+alternative reading would also have been unimplementable as stated:
+`$digits` is `totp_digits`, and `CTGUserbaseHTTP`'s config — which the
+spec fixes at five keys — carries no TOTP configuration, so a producer
+had no source for the argument other than a literal `6`.
+
+**`name` uses `CTGValidator::string()`, and a `null` cannot reach the
+core through the boundary.** The doc types `name` as "optional, string"
+on `/auth/register`, `PATCH /me`, `POST /admin/users` and
+`PATCH /admin/user`. `updateProfile` and `adminUpdateUser` both accept
+`name: null` as "clear the stored name" (`$input['name'] === null ? null
+: (string) …`), which a non-empty-string validator refuses with a 400.
+**Flagged for the doc/spec owners:** either the parameter is "optional,
+nullable string" or clearing a name is deliberately reachable only from
+a direct caller. Nothing in the conformance suite reaches it either way,
+and the stricter reading was taken because it is the one the doc's word
+"string" states.
+
+**Optional parameters are declared without endpoint-side defaults, and
+their absence is carried by omission.** `roles` on `POST /admin/groups`
+is the case the spec rules on (rule 3: the default lives in
+`createGroup`, not at the endpoint), and the same reasoning covers
+`limit`/`offset` on `GET /admin/users` and `status`/`email_verified`/
+`roles` on `POST /admin/users`, which the doc's table also gives
+defaults for. Every one of those defaults already exists in the core,
+identically, so declaring it twice would leave the core's own default
+unexercised and let a direct caller and an HTTP caller diverge silently.
+Producers therefore copy an optional parameter into the operation input
+only when `$request->params()` actually carries the key — which matters,
+because the operations distinguish absent from null with
+`array_key_exists`.
+
+**`/auth/refresh` with no cookie raises `REFRESH_TOKEN_UNKNOWN` rather
+than hand-building a 401.** The doc requires the plain-string 401 without
+calling the operation. Constructing the error and returning
+`$http->failure()` produces exactly that envelope through the one code
+path that owns the shape rule, and the operation is still never called —
+asserted in `CTGEndpointAuthTest` as `refresh_tokens->calls('findByHash')
+=== 0`. The alternative — a bespoke `initRaw` at the call site — would
+put the envelope-shape rule in a second place.
+
+**`/auth/logout` emits the clearing directive on both branches.** The
+doc's cookie table says logout "reads the cookie; clears it", and says
+of the no-cookie case only that the answer is 200 with the identical
+body and the operation is never called. Clearing unconditionally is
+idempotent, keeps the two branches' responses identical in headers as
+well as body, and cannot revoke anything, since nothing is read.
+
+**No endpoint supplies `current_refresh_token`.** `changePassword`,
+`revokeOtherSessions`, `listSessions` and `confirmEmailChange` all accept
+it, and it is the parameter that spares the caller's own session from a
+mass revocation. It is not reachable at the boundary: the refresh cookie
+is scoped `Path=/auth/refresh`, so a browser never presents it to
+`/me/password` or `/me/sessions`, and the doc's cookie table names
+exactly two endpoints that read the cookie. The endpoints therefore pass
+the parameter nowhere, and a mass revocation from `/me/password` ends
+the calling session too. See "Tests believed wrong" for the one
+conformance case this collides with.
+
+**`buildServerConfig` writes exactly the five keys the spec names.** It
+does not forward `cors_validated`, so the server validates the policy the
+deployment handed it; a deployment passing an already-exported policy
+map pays one `fromArray()->validate()` per request, which is the
+posture api-server's own default takes.
+
+### Batch 4: tests believed wrong, with the reason each is unsatisfiable
+
+Three pipelines are red against an implementation that follows the spec,
+and each is red because of one assert that contradicts something else the
+suite or the spec requires. None was worked around in `src/`.
+
+**`CTGEndpointMappingTest` — "A SESSION_NOT_OWNED — 404, byte-identical to
+a SESSION_NOT_FOUND response", the assert "and the two are identical".**
+The map-shaped envelope carries the error's own `type` — that is the
+whole reason the spec rebound to api-server 2.0's open type set ("this
+library's own type names — `PERMISSION_DENIED`, `GROUP_NOT_FOUND`,
+`TOTP_CODE_REPLAYED` — go out verbatim"), and the same file's
+walk-every-type pipeline asserts that every map envelope carries `type`
+and `message`. Two envelopes whose types differ can therefore never be
+`===`. What the doc's identity claim can be true of is the **status and
+the client message**, which are `404` / `"Resource not found"` for both,
+and the absence of `details` — all of which the surrounding asserts
+already check and all of which pass. **Fix:** compare
+`['status', envelope['message']]`, or drop the whole-envelope `===`.
+
+**`CTGEndpointMappingTest` — "A GROUP_NOT_FOUND — 404, byte-identical to a
+USER_NOT_FOUND response", the asserts "identical to the user failure with
+details hidden" and "and identical with details exposed".** The same
+contradiction, and this one is also in direct conflict with
+`CTGEndpointAdminGroupsTest`'s "DELETE /admin/group?id= for an unknown id
+… 404" pipeline, which asserts `result.type === 'GROUP_NOT_FOUND'` on the
+wire and passes. Both cannot hold. The spec's Endpoint Binding section
+states the wire type normatively, so the endpoint case is the one kept.
+The two `details`-absence asserts in the same pipeline pass unchanged.
+**Fix:** the same as above.
+
+**`CTGEndpointPasswordTest` — "POST /me/password succeeding — the cookie is
+untouched, and the caller's session still refreshes afterwards", the
+assert "and the caller's session still refreshes afterwards"
+(computed 401, expected 200).** `changePassword` revokes every session of
+the account except the one named by `current_refresh_token`; the fixture's
+`$pwChange` sends a bearer token and **no cookie at all**, so no
+implementation can name a session to spare, and the login's refresh token
+is revoked along with the rest. The preceding four asserts — the 200, the
+`password_changed` shape, and the absence of any `Set-Cookie` — all pass
+and are the case's actual subject. **Fix:** send the login's cookie on the
+`/me/password` request and have the endpoint forward it as
+`current_refresh_token`; note that this also requires deciding whether an
+endpoint outside `/auth/refresh` may read a cookie the browser will never
+send it (`Path=/auth/refresh`), which is the open question logged under
+"No endpoint supplies `current_refresh_token`".
