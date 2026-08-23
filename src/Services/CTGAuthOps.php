@@ -148,6 +148,14 @@ class CTGAuthOps {
         $granted = $this->_permissions->resolveGrants($user['roles'], $user['group_ids']);
         $access  = $this->_jwt->issue((string) $user['id'], $granted, 'full', $this->_policy['access_ttl']);
 
+        // The session identity binding, minted here and in renewSession and nowhere else. The pair
+        // (access token jti, refresh record) is established at issue time by the only two operations
+        // that ever issue an access token, and it names exactly one record: the live end of this chain.
+        $this->_refreshTokens->bindAccessJTI(
+            (string) $refresh['record']['id'],
+            (string) $access['claims']['jti']
+        );
+
         if ($novel) {
             $this->_mail(Mailer::NEW_DEVICE_LOGIN, (string) $user['email'], [
                 'ip'         => $device['ip'] ?? null,
@@ -170,12 +178,41 @@ class CTGAuthOps {
         $granted = $this->_permissions->resolveGrants($user['roles'], $user['group_ids']);
         $access  = $this->_jwt->issue((string) $user['id'], $granted, 'full', $this->_policy['access_ttl']);
 
+        // The binding follows the chain FORWARD onto the successor, so the newest access token
+        // always names the newest live record.
+        $this->_refreshTokens->bindAccessJTI(
+            (string) $refreshToken['record']['id'],
+            (string) $access['claims']['jti']
+        );
+
         return [
             'access_token'       => $access['token'],
             'access_expires_at'  => $access['claims']['exp'],
             'refresh_token'      => $refreshToken['plaintext'],
             'refresh_expires_at' => $refreshToken['record']['expires_at'],
         ];
+    }
+
+    // :: ARRAY -> ARRAY|NULL
+    // Session Identity: the caller's own refresh record, resolved from the presented access token's `jti` claim, or NULL when it cannot be identified.
+    // NOTE: Positional, like checkAttempt / startSession / renewSession — it takes a CLAIM array, not an operation input map, and is not endpoint-reachable.
+    // NOTE: A record belonging to another account is treated as NO MATCH rather than as an error: it is unreachable without a forged token, and the
+    //       fail-closed answer is "spare nothing".
+    // NOTE: Every consumer treats a NULL the same way — nothing is spared. An access token minted before this binding existed, a record already purged,
+    //       a chain already revoked: all of them lose every session including the caller's own, which is the safe direction for an operation that ends sessions.
+    public function sessionOfActor(array $actor): ?array {
+        $jti = $actor['jti'] ?? null;
+        if (!is_string($jti) || $jti === '') {
+            return null;
+        }
+        $record = $this->_refreshTokens->findByAccessJTI($jti);
+        if ($record === null) {
+            return null;
+        }
+        if ((string) $record['user_id'] !== (string) ($actor['sub'] ?? '')) {
+            return null;
+        }
+        return $record;
     }
 
     /**
@@ -502,7 +539,11 @@ class CTGAuthOps {
      *
      */
 
-    // :: {token:STRING, current_refresh_token?:STRING} -> profile
+    // :: {token:STRING} -> profile
+    // NOTE: Revokes EVERY session, with none spared, and takes no input by which one could be. It is unauthenticated — reached by presenting an emailed
+    //       one-time token — so there is no access token, no actor and no jti from which Session Identity could resolve a caller's session.
+    // NOTE: Revoking everything is the right answer and not merely the available one: the caller has proved control of the NEW mailbox, which says nothing
+    //       about which live sessions are theirs, and an email change is exactly when an attacker holding a session would be locking the owner out.
     public function confirmEmailChange(array $input): array {
         $record = $this->_tokens->consumeOneTimeToken((string) ($input['token'] ?? ''), 'email_change');
 
@@ -537,11 +578,7 @@ class CTGAuthOps {
             'expires_at'   => $revert['record']['expires_at'],
         ]);
 
-        $this->_refreshTokens->revokeAllForUser(
-            (string) $user['id'],
-            $now,
-            $this->_recordIdFor($input['current_refresh_token'] ?? null)
-        );
+        $this->_refreshTokens->revokeAllForUser((string) $user['id'], $now);
 
         return $this->_profile(array_merge($user, [
             'email'             => $target,
@@ -665,7 +702,10 @@ class CTGAuthOps {
         ]));
     }
 
-    // :: {actor:ARRAY, current_password:STRING, new_password:STRING, current_refresh_token?:STRING} -> {status:STRING}
+    // :: {actor:ARRAY, current_password:STRING, new_password:STRING} -> {status:STRING}
+    // NOTE: Spares the session sessionOfActor($actor) names; a NULL spares nothing. There is no token parameter and no conforming client could fill one —
+    //       the refresh cookie is scoped to /auth/refresh and is presented nowhere else.
+    // NOTE: The caller keeps working and is told nothing extra — no reissued token, no cookie — because the credentials it already holds are still the live ones.
     public function changePassword(array $input): array {
         $user = $this->_self($input, 'password:change');
 
@@ -679,22 +719,23 @@ class CTGAuthOps {
             'password_hash' => $this->_hasher->hash((string) $input['new_password']),
             'updated_at'    => $now,
         ]);
+        $mine = $this->sessionOfActor($input['actor'] ?? []);
         $this->_refreshTokens->revokeAllForUser(
             (string) $user['id'],
             $now,
-            $this->_recordIdFor($input['current_refresh_token'] ?? null)
+            $mine === null ? null : (string) $mine['id']
         );
         $this->_mail(Mailer::PASSWORD_CHANGED, (string) $user['email'], ['changed_at' => $now]);
 
         return ['status' => 'password_changed'];
     }
 
-    // :: {actor:ARRAY, current_refresh_token?:STRING} -> [sessionSummary]
+    // :: {actor:ARRAY} -> [sessionSummary]
+    // NOTE: `current` is TRUE for the record sessionOfActor($actor) names and FALSE for every other; when it names none, no summary is current
     public function listSessions(array $input): array {
         $actor = $this->_requireActor($input, 'sessions:manage');
 
-        $currentHash = $input['current_refresh_token'] ?? null;
-        $currentHash = $currentHash === null ? null : $this->_digest((string) $currentHash);
+        $mine = $this->sessionOfActor($actor);
 
         $summaries = [];
         foreach ($this->_refreshTokens->listActiveByUser((string) $actor['sub'], $this->_clock->now()) as $record) {
@@ -704,7 +745,7 @@ class CTGAuthOps {
                 'user_agent'   => $record['user_agent'],
                 'created_at'   => $record['created_at'],
                 'last_used_at' => $record['last_used_at'],
-                'current'      => $currentHash !== null && hash_equals((string) $record['token_hash'], $currentHash),
+                'current'      => $mine !== null && (string) $record['id'] === (string) $mine['id'],
             ];
         }
         return $summaries;
@@ -726,14 +767,16 @@ class CTGAuthOps {
         return ['status' => 'revoked'];
     }
 
-    // :: {actor:ARRAY, current_refresh_token?:STRING} -> {status:STRING, count:INT}
+    // :: {actor:ARRAY} -> {status:STRING, count:INT}
+    // NOTE: Spares the session sessionOfActor($actor) names; a NULL spares nothing — an operation whose purpose is to end sessions fails closed
     public function revokeOtherSessions(array $input): array {
         $actor = $this->_requireActor($input, 'sessions:manage');
 
+        $mine  = $this->sessionOfActor($actor);
         $count = $this->_refreshTokens->revokeAllForUser(
             (string) $actor['sub'],
             $this->_clock->now(),
-            $this->_recordIdFor($input['current_refresh_token'] ?? null)
+            $mine === null ? null : (string) $mine['id']
         );
         return ['status' => 'revoked', 'count' => $count];
     }
@@ -935,16 +978,6 @@ class CTGAuthOps {
     // :: STRING, STRING, ARRAY -> VOID
     private function _mail(string $event, string $recipient, array $data): void {
         $this->_mailer->send($event, $recipient, $data);
-    }
-
-    // :: ?STRING -> ?STRING
-    // The refresh-token record id a plaintext names, or null when none was supplied or none matches
-    private function _recordIdFor(?string $token): ?string {
-        if ($token === null) {
-            return null;
-        }
-        $record = $this->_refreshTokens->findByHash($this->_digest($token));
-        return $record === null ? null : (string) $record['id'];
     }
 
     // :: ARRAY -> profile

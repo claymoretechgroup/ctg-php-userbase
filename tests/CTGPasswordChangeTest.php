@@ -120,7 +120,7 @@ $pipelines[] = CTGTest::init('renewSession rebinds — log in, refresh once, the
             $world['sessions'] = Fixture::sessions($world, 3);
             $world['renewed']  = $world['auth']->refresh([
                 'refresh_token' => $world['sessions'][0]['token'], 'ip' => '1.1.1.1', 'user_agent' => 'UA 1',
-            ]);
+            ])['state'];
             $world['auth']->changePassword([
                 'actor'            => $world['jwt']->verify($world['renewed']['access_token'], 'full'),
                 'current_password' => Fixture::PASSWORD,

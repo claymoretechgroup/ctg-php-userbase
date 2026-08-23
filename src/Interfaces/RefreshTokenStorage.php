@@ -15,6 +15,17 @@ interface RefreshTokenStorage {
     // :: STRING -> ARRAY|NULL
     public function findById(string $id): ?array;
 
+    // :: STRING -> ARRAY|NULL
+    // The READ side of the session identity binding: the record issued alongside the access token carrying $jti, or NULL when no record carries it
+    // NOTE: Exact string equality over the WHOLE table — no user_id, revoked_at or expires_at predicate. Ownership is the caller's check, and a
+    //       revoked or expired record still coming back is correct: the caller is asking which record its token named, not whether that record is live
+    public function findByAccessJTI(string $jti): ?array;
+
+    // :: STRING, STRING -> VOID
+    // The WRITE side: records on an already-inserted refresh record the jti of the access token issued with it
+    // NOTE: Written by startSession and renewSession and nowhere else. A re-bind is a no-op, never a write failure
+    public function bindAccessJTI(string $id, string $jti): void;
+
     // :: STRING, INT -> VOID
     public function markUsed(string $id, int $at): void;
 

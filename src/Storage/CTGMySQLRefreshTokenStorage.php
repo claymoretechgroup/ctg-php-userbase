@@ -16,7 +16,7 @@ class CTGMySQLRefreshTokenStorage implements Interfaces\RefreshTokenStorage {
     // The refresh token record shape, in Data Shapes key order
     public const COLUMNS = [
         'id', 'user_id', 'token_hash', 'expires_at', 'revoked_at', 'replaced_by_id',
-        'parent_id', 'user_agent', 'ip', 'created_at', 'last_used_at',
+        'parent_id', 'access_jti', 'user_agent', 'ip', 'created_at', 'last_used_at',
     ];
 
     // The column widths of the two device values, from schema/mysql.sql
@@ -94,6 +94,24 @@ class CTGMySQLRefreshTokenStorage implements Interfaces\RefreshTokenStorage {
     public function findById(string $id): ?array {
         $rows = $this->_db->run('SELECT * FROM refresh_tokens WHERE id = ? LIMIT 1', [$id]);
         return $rows === [] ? null : $this->_shape($rows[0]);
+    }
+
+    // :: STRING -> ARRAY|NULL
+    // The read side of the session identity binding, driving from idx_refresh_access_jti
+    // NOTE: The WHOLE table, with no user_id, revoked_at or expires_at predicate — ownership is sessionOfActor's check, and a revoked
+    //       record still answering is correct: the question is which record the token named, not whether that record is live
+    public function findByAccessJTI(string $jti): ?array {
+        if ($jti === '') {
+            return null;
+        }
+        $rows = $this->_db->run('SELECT * FROM refresh_tokens WHERE access_jti = ? LIMIT 1', [$jti]);
+        return $rows === [] ? null : $this->_shape($rows[0]);
+    }
+
+    // :: STRING, STRING -> VOID
+    // The write side. Not UNIQUE in the schema, so a re-bind is an ordinary UPDATE rather than a write failure
+    public function bindAccessJTI(string $id, string $jti): void {
+        $this->_db->execute('UPDATE refresh_tokens SET access_jti = ? WHERE id = ?', [$jti, $id]);
     }
 
     // :: STRING, INT -> VOID
@@ -197,6 +215,7 @@ class CTGMySQLRefreshTokenStorage implements Interfaces\RefreshTokenStorage {
             'revoked_at'     => $row['revoked_at'] === null ? null : (int) $row['revoked_at'],
             'replaced_by_id' => $row['replaced_by_id'] === null ? null : (string) $row['replaced_by_id'],
             'parent_id'      => $row['parent_id'] === null ? null : (string) $row['parent_id'],
+            'access_jti'     => $row['access_jti'] === null ? null : (string) $row['access_jti'],
             'user_agent'     => $row['user_agent'] === null ? null : (string) $row['user_agent'],
             'ip'             => $row['ip'] === null ? null : (string) $row['ip'],
             'created_at'     => (int) $row['created_at'],

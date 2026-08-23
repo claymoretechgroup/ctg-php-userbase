@@ -179,7 +179,7 @@ $pipelines[] = CTGTest::init('renewSession binds the successor — after a rotat
             $world['renewed'] = $world['auth']->refresh(array_merge(
                 ['refresh_token' => $world['state']['refresh_token']],
                 $ssDevice
-            ));
+            ))['state'];
             $world['second'] = $world['jwt']->verify($world['renewed']['access_token'], 'full');
             $world['live']   = $world['refresh_tokens']->findByHash(hash('sha256', $world['renewed']['refresh_token']));
             return $world;

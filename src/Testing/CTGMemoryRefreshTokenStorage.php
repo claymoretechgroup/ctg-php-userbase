@@ -12,7 +12,8 @@ class CTGMemoryRefreshTokenStorage implements RefreshTokenStorage {
     public const FIELD_DEFAULTS = [
         'id' => '', 'user_id' => '', 'token_hash' => '', 'expires_at' => 0,
         'revoked_at' => null, 'replaced_by_id' => null, 'parent_id' => null,
-        'user_agent' => null, 'ip' => null, 'created_at' => 0, 'last_used_at' => null,
+        'access_jti' => null, 'user_agent' => null, 'ip' => null,
+        'created_at' => 0, 'last_used_at' => null,
     ];
 
     /* Instance Properties */
@@ -61,6 +62,31 @@ class CTGMemoryRefreshTokenStorage implements RefreshTokenStorage {
     public function findById(string $id): ?array {
         $this->_record('findById');
         return $this->_records[$id] ?? null;
+    }
+
+    // :: STRING -> ARRAY|NULL
+    // The read side of the session identity binding — exact equality over the whole table, with no liveness predicate
+    public function findByAccessJTI(string $jti): ?array {
+        $this->_record('findByAccessJTI');
+        if ($jti === '') {
+            return null;
+        }
+        foreach ($this->_records as $stored) {
+            if ($stored['access_jti'] !== null && hash_equals((string) $stored['access_jti'], $jti)) {
+                return $stored;
+            }
+        }
+        return null;
+    }
+
+    // :: STRING, STRING -> VOID
+    // The write side. A re-bind moves the binding forward; binding an id nothing minted is a no-op
+    public function bindAccessJTI(string $id, string $jti): void {
+        $this->_record('bindAccessJTI');
+        if (!isset($this->_records[$id])) {
+            return;
+        }
+        $this->_records[$id]['access_jti'] = $jti;
     }
 
     // :: STRING, INT -> VOID

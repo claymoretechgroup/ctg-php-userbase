@@ -25,7 +25,7 @@ $pipelines = [];
 // The refresh token record shape, in Data Shapes key order
 $rtKeys = [
     'id', 'user_id', 'token_hash', 'expires_at', 'revoked_at', 'replaced_by_id',
-    'parent_id', 'user_agent', 'ip', 'created_at', 'last_used_at',
+    'parent_id', 'access_jti', 'user_agent', 'ip', 'created_at', 'last_used_at',
 ];
 
 // Seeds a user and returns its id — refresh rows carry a user_id, and
@@ -56,7 +56,7 @@ $pipelines[] = CTGStagingTest::init('insert assigns a hex id; findById and findB
             return $world;
         })
     ->assert('the returned id is bin2hex of sixteen octets', fn(CTGTestState $state) => $state->getSubject()['id'], Staging::isHexId())
-    ->assert('the record carries the eleven keys in Data Shapes order', fn(CTGTestState $state) => array_keys($state->getSubject()['by_id']), CTGTestPredicates::equals($rtKeys))
+    ->assert('the record carries the twelve keys in Data Shapes order', fn(CTGTestState $state) => array_keys($state->getSubject()['by_id']), CTGTestPredicates::equals($rtKeys))
     ->assert('the hash lookup finds the same record', fn(CTGTestState $state) => $state->getSubject()['by_hash'] === $state->getSubject()['by_id'], CTGTestPredicates::isTrue())
     ->assert('expires_at is an int', fn(CTGTestState $state) => $state->getSubject()['by_id']['expires_at'], CTGTestPredicates::isType('integer'))
     ->assert('an unset revoked_at is null with the key present', fn(CTGTestState $state) => $state->getSubject()['by_id']['revoked_at'], CTGTestPredicates::isNull())
