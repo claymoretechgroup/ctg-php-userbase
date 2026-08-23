@@ -3012,3 +3012,8 @@ authority over everything. Worth a clause.
 8. **Wording/consistency batch → ACCEPTED as listed** (doc items: verify step-1 wording; MFA five-codes case outside the delay window; register→verify→login in the Reserved Roles case; listPermissions catch in spec; forgotPassword records no own failure. Spec items: JSON_SEARCH literal escape; raw transaction statements; CTGPasswordHasher ctor config; memory doubles honor supplied ids; readRefreshCookie = CTGRequest::cookies(); all 28 producer class names listed. api-server spec: ArgumentCountError sentence corrected.)
 
 **Application order:** design doc amendments (rulings 1–6, 8) → userbase spec → implementation + tests (target 798/798) → re-review of the changed surfaces → then api-server 2.1 (ruling 7).
+
+### Orchestrator rulings while applying (2026-08-23)
+- Already-used one-time-token error stays purpose-dependent (RESET_TOKEN_USED / VERIFICATION_TOKEN_INVALID) — no new type.
+- GROUP_NOT_FOUND vs USER_NOT_FOUND are not a hiding pair; that CTGEndpointMappingTest pipeline is to be arbitrated to status/message/details identity (not byte-identical).
+- `confirmEmailChange` (and `revertEmailChange` if applicable) drop `current_refresh_token` and revoke ALL sessions — unauthenticated + no cookie reachable → no caller session identifiable → fail toward revocation.
