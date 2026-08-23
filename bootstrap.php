@@ -71,7 +71,8 @@ $random = CTGSystemRandom::init();
 $hasher = CTGPasswordHasher::init(['random' => $random]);
 $cipher = CTGSodiumSecretCipher::init([
     // 32 raw octets, base64-encoded in the environment
-    'key' => (string) base64_decode($env('USERBASE_SECRETBOX_KEY'), true),
+    'key'    => (string) base64_decode($env('USERBASE_SECRETBOX_KEY'), true),
+    'random' => $random,
 ]);
 $base32 = new CTGBase32Codec();
 

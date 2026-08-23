@@ -2635,3 +2635,32 @@ and are the case's actual subject. **Fix:** send the login's cookie on the
 endpoint outside `/auth/refresh` may read a cookie the browser will never
 send it (`Path=/auth/refresh`), which is the open question logged under
 "No endpoint supplies `current_refresh_token`".
+
+### Batch 4: the entry points verified against the running staging container
+
+`php -l` is clean for all 28 files under `public/` and for `bootstrap.php`
+(container PHP 8.3.30). Beyond the lint, the deployment shape was
+exercised end to end against the staging Apache container, whose
+`DocumentRoot` is `/var/www/html/public`, with the seven `USERBASE_*`
+values supplied through a temporary `SetEnv` conf (removed afterwards):
+
+- `POST /auth/login.php` with `{"email":"user@example.com"}` →
+  **400**, `{"success":false,"result":{"password":"Required"}}`, carrying
+  `Access-Control-Allow-Origin`, `Vary: Origin`,
+  `Access-Control-Allow-Credentials: true` and
+  `Content-Type: application/json; charset=utf-8`.
+- the same with a valid password against the empty staging schema →
+  **403**,
+  `{"success":false,"result":{"type":"INVALID_CREDENTIALS","message":"Invalid credentials"}}`
+  — a real MySQL round trip through the nine `CTGMySQL*Storage` classes.
+- the same body form-encoded → **400**,
+  `{"success":false,"result":{"type":"INVALID_CONTENT_TYPE","message":"Unsupported content type"}}`
+  — the forced `acceptedContentTypes` doing its job in a real request.
+- `GET /me/` with no bearer token → **401**,
+  `{"success":false,"result":"Authorization token required"}` — the
+  plain-STRING envelope from the lifecycle's own step-6 gate, and
+  `DirectoryIndex index.php` resolving the directory entry point.
+
+Two wiring corrections came out of that pass, both in `bootstrap.php` and
+neither in the library: `CTGSodiumSecretCipher` takes `random` as well as
+`key`, and `CTGDBConn`'s user field is `username`, not `user`.
