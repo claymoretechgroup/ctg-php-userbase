@@ -3017,3 +3017,63 @@ authority over everything. Worth a clause.
 - Already-used one-time-token error stays purpose-dependent (RESET_TOKEN_USED / VERIFICATION_TOKEN_INVALID) — no new type.
 - GROUP_NOT_FOUND vs USER_NOT_FOUND are not a hiding pair; that CTGEndpointMappingTest pipeline is to be arbitrated to status/message/details identity (not byte-identical).
 - `confirmEmailChange` (and `revertEmailChange` if applicable) drop `current_refresh_token` and revoke ALL sessions — unauthenticated + no cookie reachable → no caller session identifiable → fail toward revocation.
+
+## Spec amendment (2026-08-23)
+
+`docs/spec.md` rebound from design doc `9a75d84` to **`7d273cf`**, header re-pinned and marked "Spec revision 2026-08-23". Spec only; `src/` and `tests/` untouched. Judgment calls made while applying, in the order the rulings are numbered.
+
+### `markConsumed` keeps its `at` argument — the ruling's shorthand is not the signature
+
+The ruling writes `UsedJTIStorage::markConsumed(jti): int`, but the design doc's port table (and the existing interface, and every call site) is `markConsumed(jti, at) -> int`: the timestamp the write stamps is supplied by the caller from the bound clock, exactly as `OneTimeTokenStorage::markUsed(id, at)` does. The spec binds `markConsumed(string $jti, int $at): int` — the doc's shape, with the return type changed and nothing else. Dropping `at` would have put a clock read inside the storage, which ruling 3 forbids in the same breath.
+
+### `sessionOfActor` is public and positional on `CTGAuthOps`
+
+The doc's Auth Flows contract table lists it as an operation, so it is public; it takes a claim array rather than an `array $input` map, so it joins `checkAttempt` / `startSession` / `renewSession` as a positional method. Spec: `sessionOfActor(array $actor): ?array`. The Auth Flows mapping count moves 23 → 24.
+
+### The wire-type collapse is a constant map, `CTGUserbaseHTTP::WIRE_TYPES` — JC-30
+
+`toHTTPError` already dispatches through two class constants (`AUTH_TYPES`, `MAPPING`), so the collapse is a third: `['SESSION_NOT_OWNED' => 'SESSION_NOT_FOUND']`, read once while building the map-shaped envelope as `WIRE_TYPES[$e->type] ?? $e->type`. One entry today; the scoped-holder 403 pair needs none, because `_requireOver` already throws one type with one message on both branches. Recorded in the mapping table's new **wire type** column and as a rule paragraph.
+
+### `GROUP_NOT_FOUND` / `USER_NOT_FOUND`: the spec's "byte-identical" claim was corrected, not deleted
+
+The old spec asserted byte-identity for that pair. Per the orchestrator ruling it now asserts identity in **status, message, and `details`**, and states that the two keep their own wire types because nothing is hidden between them. Byte-identity is now claimed for `SESSION_NOT_OWNED` / `SESSION_NOT_FOUND` alone.
+
+### No endpoint-layer `name` validator — JC-29
+
+The doc permits one as an *additional* check. Adding it would convert the specified 422 `INVALID_ARGUMENT` into a 400 parameter failure keyed `name` for exactly the input the doc's conformance case pins at the operation level — an observable status change, not a second line of defence. The four `name` parameters keep `CTGValidator::string()`; the rule lives in `register`, `updateProfile`, `adminCreateUser`, `adminUpdateUser` as `mb_strlen($name, 'UTF-8') > 255`. Code points, because the spec already measures length that way and `VARCHAR(255)` under utf8mb4 is 255 characters.
+
+### The doubles' race arrangement is named `forceUnchanged()` — JC-31
+
+The doc requires the in-memory one-time-token and used-JTI doubles to report `0` from the write while the read still shows the record unspent, and names no method. One boolean per double (`forceUnchanged(bool $on = true): static`) is enough, since each has exactly one conditional write; `static` keeps it chainable beside `throwOn`.
+
+### `access_jti` is `CHAR(32) NULL` with a plain index, not `UNIQUE`
+
+A jti is `bin2hex(random->bytes(16))`, the width `used_jtis.jti` already uses. NULLable because the column is unset between `insert` and `bindAccessJTI`, and because a record minted before the column existed carries none — which Session Identity reads as "cannot identify the caller" and therefore as sparing nothing. `UNIQUE` was refused: it would make a re-bind a write failure rather than a no-op and buys nothing over uniqueness that already holds by construction.
+
+### `JSON_SEARCH`'s escape argument: the spec was wrong, the code is right
+
+The old bound-values table bound the escape character as value 2. MySQL refuses a placeholder there — it must be a constant readable at prepare time — and the implementation writes the literal `'|'` inline. The spec now says three bound values plus one inline literal, on both statements (`users` and `user_groups`), and says why the pipe is still the right character.
+
+### Transactions are raw statements, stated in the storage notes
+
+`CTGDB` exposes no transaction handle and no `CTGDBConn`, so `START TRANSACTION` / `COMMIT` / `ROLLBACK` go through `execute()` with the rollback in a catch. Added as a row of Storage implementation notes naming the five multi-statement operations that use it.
+
+### `Util\CTGPasswordHasher`'s config map is now declared
+
+The class inventory listed the constructor's consumed keys but nothing declared the map. Engine Bindings → Password hashing now shows `init(['random' => …, 'algo'? , 'options'?])`, with `random` required (it is what `dummyHash` is built from) and the key deliberately outside the library configuration map.
+
+### `verify` step 1 restated to match doc and code
+
+Was "exactly 3 non-empty segments". Now: three segments, **header and payload** non-empty, signature segment untested at this step, with the doc's reason — an `alg: none` forgery must reach step 2 and be reported as `TOKEN_ALGORITHM_MISMATCH`.
+
+### Two wording items had no spec surface to bind
+
+The doc's MFA five-failures case (each submission outside the attempt-delay window) and the Reserved Roles fresh-deployment case (`register` → **`verifyEmail`** → `login` → `GET /me`) are conformance-case wordings. This spec states no conformance cases — Testing Posture says the doc's section is the test source of truth and that the spec "adds no cases and softens none" — so there was nothing to restate. Both are already bound in `tests/`, and the doc is the authority the suite reads.
+
+### Release Gate 1's grep narrowed in the spec's own words
+
+Testing Posture previously allowed `time()` hits in `Util` **and** `Storage`. With ruling 3 the allowed set is `Util` alone; `random_bytes`/`random_int`/`mt_rand` still allow both. Gate 4 now names `register` alongside `login`, audited by counting `hash` invocations.
+
+### Not amended, deliberately
+
+`schema/mysql.sql` itself was not touched (spec-only task); the spec's DDL block carries `access_jti` and `idx_refresh_access_jti`, and the file has to follow when the implementation batch runs. `src/Testing/CTGMemoryGroupStorage::insert` still overwrites a supplied id — the spec now states that both doubles honour one, which is a change the implementation batch owes.

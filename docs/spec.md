@@ -1,12 +1,16 @@
 # ctg-php-userbase — PHP Implementation Specification
 
 Stage 2 artifact. Implements `design-docs/userbase-design-doc.md`
-("CTG Userbase") at commit **`9a75d84`** — **the sole behavioral
-authority**. Every behavior in this
-spec traces to a section of that document; sections are cited by name
-rather than by line number, because the document is still being amended,
-which is why the commit is named here rather than a date. Where this spec makes a decision the design
-doc left to the language spec, the decision is recorded in
+("CTG Userbase") at commit **`7d273cf`** — **the sole behavioral
+authority**. **Spec revision 2026-08-23**: this revision rebinds the
+document from `9a75d84` to `7d273cf` and carries that commit's eight
+amendments — indexed under the doc's Purpose as *Amendments
+(2026-08-23)* — into every section of this spec they reach. Every
+behavior in this spec traces to a section of that document; sections are
+cited by name rather than by line number, because the document is still
+being amended, which is why the commit is named here rather than a date.
+Where this spec makes a decision the design doc left to the language
+spec, the decision is recorded in
 [Language-Specific Decisions](#language-specific-decisions) with the
 design-doc section that authorizes it.
 
@@ -246,6 +250,17 @@ interface RefreshTokenStorage {
     public function findByHash(string $tokenHash): ?array;
     // :: STRING -> ARRAY|NULL
     public function findById(string $id): ?array;
+    // :: STRING -> ARRAY|NULL
+    // The read side of the session identity binding: the record issued
+    // alongside the access token carrying $jti, or null when no record
+    // carries it. Exact string equality over the whole table; the caller
+    // checks ownership.
+    public function findByAccessJTI(string $jti): ?array;
+    // :: STRING, STRING -> VOID
+    // The write side: records on an already-inserted refresh record the
+    // jti of the access token issued with it. Written by startSession and
+    // renewSession and nowhere else.
+    public function bindAccessJTI(string $id, string $jti): void;
     // :: STRING, INT -> VOID
     public function markUsed(string $id, int $at): void;
     // :: STRING, INT, ?STRING -> VOID
@@ -263,8 +278,13 @@ interface OneTimeTokenStorage {
     public function insert(array $record): string;
     // :: STRING, STRING -> ARRAY|NULL
     public function findByHash(string $purpose, string $tokenHash): ?array;
-    // :: STRING, INT -> VOID
-    public function markUsed(string $id, int $at): void;
+    // :: STRING, INT -> INT
+    // CONDITIONAL WRITE. Marks the record used only if it is not already
+    // marked, and returns the rows it changed: 1 when this call spent the
+    // token, 0 when it was already spent or does not exist. The test and
+    // the write are one indivisible operation — a binding that reads,
+    // decides, then writes does not satisfy this port.
+    public function markUsed(string $id, int $at): int;
     // :: STRING, STRING, INT -> INT
     public function invalidateAllForUser(string $userId, string $purpose, int $at): int;
 }
@@ -298,8 +318,11 @@ interface UsedJTIStorage {
     public function find(string $jti): ?array;
     // :: ARRAY -> VOID
     public function insert(array $record): void;
-    // :: STRING, INT -> VOID
-    public function markConsumed(string $jti, int $at): void;
+    // :: STRING, INT -> INT
+    // CONDITIONAL WRITE, on the same terms as OneTimeTokenStorage::markUsed:
+    // 1 when this call claimed the identifier, 0 when it was already
+    // claimed or no record exists for it. Indivisible test-and-write.
+    public function markConsumed(string $jti, int $at): int;
     // :: STRING -> INT
     public function incrementFailure(string $jti): int;
 }
@@ -573,6 +596,13 @@ class CTGAuthOps
     // :: ARRAY, {plaintext:STRING, record:ARRAY} -> sessionState
     public function renewSession(array $user, array $refreshToken): array;
 
+    // :: ARRAY -> ARRAY|NULL
+    // Session Identity: the caller's own refresh record, resolved from the
+    // presented access token's `jti` claim, or NULL when it cannot be
+    // identified. Positional, like checkAttempt/startSession/renewSession
+    // — it takes a claim array, not an operation input map.
+    public function sessionOfActor(array $actor): ?array;
+
     /* Authentication lifecycle — no permission required */
 
     // :: {email:STRING, password:STRING, name?:?STRING, ip:?STRING} -> {status:STRING}
@@ -601,7 +631,9 @@ class CTGAuthOps
 
     /* Email-token operations — no permission required */
 
-    // :: {token:STRING, current_refresh_token?:STRING} -> profile
+    // :: {token:STRING} -> profile
+    // NOTE: revokes EVERY session — unauthenticated, so no caller session
+    //       is identifiable and nothing is spared
     public function confirmEmailChange(array $input): array;
 
     // :: {token:STRING} -> {status:STRING}
@@ -618,16 +650,19 @@ class CTGAuthOps
     // :: {actor:ARRAY, password:STRING, code?:STRING, recovery_code?:STRING} -> profile   [mfa:manage]
     public function disableMFA(array $input): array;
 
-    // :: {actor:ARRAY, current_password:STRING, new_password:STRING, current_refresh_token?:STRING} -> {status:STRING}   [password:change]
+    // :: {actor:ARRAY, current_password:STRING, new_password:STRING} -> {status:STRING}   [password:change]
+    // NOTE: spares the session sessionOfActor($actor) names; a NULL spares nothing
     public function changePassword(array $input): array;
 
-    // :: {actor:ARRAY, current_refresh_token?:STRING} -> [sessionSummary]   [sessions:manage]
+    // :: {actor:ARRAY} -> [sessionSummary]                          [sessions:manage]
+    // NOTE: `current` is true for the record sessionOfActor($actor) names
     public function listSessions(array $input): array;
 
     // :: {actor:ARRAY, session_id:STRING} -> {status:STRING}          [sessions:manage]
     public function revokeSession(array $input): array;
 
-    // :: {actor:ARRAY, current_refresh_token?:STRING} -> {status:STRING, count:INT}   [sessions:manage]
+    // :: {actor:ARRAY} -> {status:STRING, count:INT}                [sessions:manage]
+    // NOTE: spares the session sessionOfActor($actor) names; a NULL spares nothing
     public function revokeOtherSessions(array $input): array;
 
     // :: {actor:ARRAY, new_email:STRING, password:STRING, code?:STRING, recovery_code?:STRING} -> {status:STRING}   [email:change]
@@ -847,8 +882,29 @@ conformance double.
 
 ### `CTG\Userbase\Storage` — CTGDB / MySQL implementations
 
-Each takes `['db' => CTGDB, 'random' => RandomSource]` and implements the
-matching contract. Schema in [MySQL Schema](#mysql-schema).
+Each takes `['db' => CTGDB, 'random' => RandomSource, 'clock' => Clock]`
+and implements the matching contract. Schema in
+[MySQL Schema](#mysql-schema).
+
+**All three keys are required on all nine**, including the storages that
+never stamp a time and the ones whose every time-bearing method already
+takes an `at` argument — the same uniform terms `random` is already bound
+on, and the design doc's The Storage Ports and the Time Source states it
+that way. An absent or wrongly typed `clock` is `INVALID_ARGUMENT` at
+construction, naming the binding, exactly as `db` and `random` already
+are. **There is no default, no `?? CTGSystemClock::init()` fallback, and
+no wall-clock read anywhere in `CTG\Userbase\Storage`**: a fallback is a
+`time()` call a conformance run can neither see nor replace, which is
+what Release Gate 1 greps for and what the amended gate now names the
+storage layer as the most likely site of.
+
+Three statements in this namespace stamp a time on their own account,
+and all three take it from `$this->_clock->now()`:
+`CTGMySQLUserStorage::removeRoleFromAll` and
+`CTGMySQLGroupStorage::removeRoleFromAll` (each writes `updated_at` on
+the rows it strips) and `CTGMySQLRecoveryCodeStorage::replaceAllForUser`
+(which writes `created_at` on the codes it inserts). Every other
+timestamp any storage writes arrives as an `at` argument from the caller.
 
 ```php
 namespace CTG\Userbase\Storage;
@@ -919,8 +975,15 @@ class CTGUserbaseHTTP
     //       to CTG\Userbase\Util
     public function now(): int;
 
+    // The wire-type collapse: internal type => the type the envelope
+    // reports. A type absent from this map goes out under its own name.
+    // NOTE: the map is the ONLY place the collapse happens; the thrown
+    //       CTGUserbaseError keeps its precise type all the way out
+    public const WIRE_TYPES = ['SESSION_NOT_OWNED' => 'SESSION_NOT_FOUND'];
+
     // :: ctgUserbaseError, ?BOOL -> {status:INT, envelope:ARRAY|STRING}
-    // Pure mapping — the design doc's toHTTPError
+    // Pure mapping — the design doc's toHTTPError. The envelope's `type`
+    // is WIRE_TYPES[$e->type] ?? $e->type; nothing else reads that map.
     public function toHTTPError(CTGUserbaseError $e, ?bool $expose = null): array;
 
     // :: STRING -> (STRING -> ARRAY)
@@ -1049,7 +1112,7 @@ namespace CTG\Userbase\Testing;
 
 class CTGFixedClock        implements Interfaces\Clock          { public function set(int $now): static; public function advance(int $seconds): static; }
 class CTGScriptedRandom    implements Interfaces\RandomSource   { public function script(string $octets): static; }
-class CTGCountingHasher    implements Interfaces\PasswordHasher { public function verifyCalls(): int; }
+class CTGCountingHasher    implements Interfaces\PasswordHasher { public function verifyCalls(): int; public function calls(string $method): int; }
 class CTGParityHasher      implements Interfaces\PasswordHasher { }
 class CTGIdentityCipher    implements Interfaces\SecretCipher   { }
 class CTGRecordingMailer   implements Interfaces\Mailer         { public function sent(): array; public function throwOnSend(bool $on): static; }
@@ -1084,11 +1147,49 @@ class CTGMemoryGroupStorage        implements Interfaces\GroupStorage {
 }
 class CTGMemoryPermissionStorage   implements Interfaces\PermissionStorage   { public function calls(string $method): int; }
 class CTGMemoryRefreshTokenStorage implements Interfaces\RefreshTokenStorage { public function calls(string $method): int; }
-class CTGMemoryOneTimeTokenStorage implements Interfaces\OneTimeTokenStorage { public function calls(string $method): int; }
+class CTGMemoryOneTimeTokenStorage implements Interfaces\OneTimeTokenStorage {
+    // NOTE: models the conditional write — markUsed() returns 1 only when
+    //       it finds the record unspent and changes it, and 0 on every
+    //       later call and for an unknown id, leaving the used_at the
+    //       first call wrote untouched.
+    // :: STRING -> INT
+    public function calls(string $method): int;
+    // :: ?BOOL -> $this
+    // Forces markUsed() to change nothing and return 0 while findByHash()
+    // still reports the record unspent — the arranged disagreement between
+    // the read and the write, which is the only way a single-process run
+    // can exercise the race the conditional write exists to close.
+    public function forceUnchanged(bool $on = true): static;
+}
 class CTGMemoryRecoveryCodeStorage implements Interfaces\RecoveryCodeStorage { public function calls(string $method): int; }
 class CTGMemoryLoginAttemptStorage implements Interfaces\LoginAttemptStorage { public function calls(string $method): int; }
-class CTGMemoryUsedJTIStorage      implements Interfaces\UsedJTIStorage      { public function calls(string $method): int; }
+class CTGMemoryUsedJTIStorage      implements Interfaces\UsedJTIStorage {
+    // NOTE: models the conditional write — markConsumed() returns 1 only
+    //       when it finds the identifier unclaimed and changes it, and 0
+    //       on every later call and for an unknown jti, leaving the
+    //       consumed_at the first call wrote untouched.
+    // :: STRING -> INT
+    public function calls(string $method): int;
+    // :: ?BOOL -> $this
+    // Forces markConsumed() to change nothing and return 0 while find()
+    // still reports consumed_at null — the same arranged disagreement.
+    public function forceUnchanged(bool $on = true): static;
+}
 ```
+
+**Every storage double assigns ids, and honours a caller-supplied one
+where the port allows.** `CTGMemoryUserStorage::insert` and
+`CTGMemoryGroupStorage::insert` both keep a non-empty `id` present on the
+record they are handed and mint one only when the key is absent or empty
+— `CTGMemoryUserStorage` a `u`-prefixed counter, `CTGMemoryGroupStorage`
+its stable integer counter. This is what lets a case seed a world with
+ids it can name, and it matches `CTGMySQLUserStorage`, whose `insert`
+mints a random hex id only when the caller supplied none. `GroupStorage`
+is still storage-assigned as a *contract*: `insert` returns the id it
+stored, no library caller supplies one, and a case that does is stating
+a fixture, not exercising a route. The two doubles must agree on this —
+a double that silently overwrote a supplied id would make the same
+fixture mean different things on the two sides.
 
 Every double additionally exposes `throwOn(string $method): static`, so
 the design doc's "storage double set to throw on any method" release
@@ -1165,6 +1266,9 @@ and is otherwise inexpressible:
 | `deleteGroup` strips the id via **one** atomic operation | `$users->calls('removeGroupFromAll') === 1` |
 | An idempotent membership call writes **nothing** | `$users->calls('update') === 0` after re-adding an existing member |
 | Non-holders are **never written** by a role-deletion cascade | `$users->modifiedIds()` contains no non-holder id |
+| `register` performs the **same hashing work on every branch** — the parity that closes the account-existence timing oracle | `$hasher->calls('hash') === 1` after each of the four branches: fresh, pending resend, active collision, locked collision |
+| A second consumption of a one-time token is decided by the **write**, not the read | `$oneTimeTokens->forceUnchanged()` then `consumeOneTimeToken` — the purpose's already-used error, and the record is not returned |
+| A second claim of a JTI is decided by the **write**, not the read | `$usedJTIs->forceUnchanged()` then `claimJTI` — `MFA_TOKEN_CONSUMED`, and through `verifyMFA` no session is started |
 
 The same surface covers the design doc's several "assert that `update` is
 never called" cases — the unknown-stored-status, zero-roles, and
@@ -1382,8 +1486,9 @@ $userRecord = [
 ];
 $refreshTokenRecord = [
     'id','user_id','token_hash','expires_at','revoked_at','replaced_by_id',
-    'parent_id','user_agent','ip','created_at','last_used_at',
-];
+    'parent_id','access_jti','user_agent','ip','created_at','last_used_at',
+];   // access_jti: ?string — the jti of the access token issued alongside
+     // this record, written by bindAccessJTI and read by findByAccessJTI
 $oneTimeTokenRecord = ['id','user_id','purpose','token_hash','payload','expires_at','used_at','created_at'];
 $recoveryCodeRecord = ['id','user_id','code_hash','used_at','created_at'];
 $loginAttemptRecord = ['identifier','ip','success','created_at'];
@@ -1544,6 +1649,15 @@ Nine storage contracts, ten tables.
 | `jwt`, `totp`, `permission_service`, `recovery`, `token_lifecycle` | the five core services | both |
 | `auth_operations` | `CTGAuthOps` | `CTGAdminOps` only |
 
+The nine storage classes are **not** configured from this map: each is
+constructed by the deployment with its own
+`['db' => …, 'random' => …, 'clock' => …]` and is then bound here by
+interface. The `clock` a storage takes is the same instance this map
+carries — `bootstrap.php` passes one `Clock` to the storages and to the
+services alike — but it arrives through the storage's own constructor,
+because a storage is a `Util`-class citizen the caller builds and hands
+in (see [the Storage section](#ctguserbasestorage--ctgdb--mysql-implementations)).
+
 `CTGTOTPService` checks `base32` the same way it checks `clock` and
 `random`: `instanceof Util\CTGBase32Codec`, `INVALID_ARGUMENT` naming it
 when absent. It is a concrete class rather than an interface — there is
@@ -1647,24 +1761,160 @@ where our convention applies.
 | `claimJTI(jti, purpose, user_id, expires_at)` | `claimJTI(string, string, string, int): void` |
 | `recordJTIFailure(jti, purpose, user_id, expires_at)` | `recordJTIFailure(string, string, string, int): int` |
 
+**The row count is the arbiter in both single-use consumptions, and the
+preceding read only chooses which error to report.**
+
+- `consumeOneTimeToken` resolves the token, then
+  `$changed = $this->_oneTimeTokens->markUsed((string) $record['id'],
+  $this->_clock->now())`. A `$changed` of `0` throws the **already-used
+  error for the purpose** — the same type `resolveOneTimeToken` step 2
+  raises: `RESET_TOKEN_USED` for `password_reset`,
+  `VERIFICATION_TOKEN_INVALID` for every other purpose. No new error type
+  is introduced for the losing caller: the client-visible fact is the
+  same one a token spent long ago produces. The record is **not**
+  returned.
+- `claimJTI` keeps its read (a record whose `consumed_at` is non-null is
+  `MFA_TOKEN_CONSUMED` before anything is written) and keeps its insert,
+  then `$changed = $this->_usedJTIs->markConsumed($jti,
+  $this->_clock->now())`. A `$changed` of `0` throws `MFA_TOKEN_CONSUMED`
+  on the strength of the write alone.
+
+A caller whose read saw the record unspent and whose write changed
+nothing therefore fails exactly as one presenting a long-spent token
+does. `verifyMFA` reaches `claimJTI` **before** `startSession`, so a
+losing caller starts no session, writes no refresh chain, and is handed
+no access token. Refresh rotation needs none of this: `rotateRefreshToken`
+is made atomic by `uq_refresh_parent`, the third single-use ledger and
+the only one whose guarantee is a uniqueness rule rather than a
+conditional write.
+
 ### Auth Flows → `Services\CTGAuthOps`
 
-All 23 Auth Flow operations map to the method of the identical
+All 24 Auth Flow operations map to the method of the identical
 name, taking one `array $input` and returning `array` — **except**
-`checkAttempt`, `startSession`, and `renewSession`, whose design-doc
-signatures are positional and are kept positional:
+`checkAttempt`, `startSession`, `renewSession`, and `sessionOfActor`,
+whose design-doc signatures are positional and are kept positional:
 
 | Design doc | PHP |
 |-----------|-----|
 | `checkAttempt(identifier)` | `checkAttempt(string $identifier): void` |
 | `startSession(user, device)` | `startSession(array $user, array $device): array` |
 | `renewSession(user, refresh_token)` | `renewSession(array $user, array $refreshToken): array` |
+| `sessionOfActor(actor)` | `sessionOfActor(array $actor): ?array` |
 | every other flow, e.g. `login({…})` | `login(array $input): array` |
+
+`sessionOfActor` is positional for the reason the other three are: it
+takes a claim array rather than an operation input map, and it is not an
+endpoint-reachable operation. It is nonetheless **public**, because the
+design doc's Auth Flows contract table lists it, and because
+`listSessions` / `revokeOtherSessions` / `changePassword` are not its
+only conceivable consumers — a trusted process holding a claim set can
+ask the same question.
 
 `logout` returns `array` (`['status' => 'logged_out']`), never `void`.
 `revokeSession` returns `['status' => 'revoked']` even though its
 endpoint answers 204 — the endpoint discards the body, the core does not
 change shape.
+
+#### Session identity, and the input that is gone
+
+**`current_refresh_token` is not an input to any operation in this
+library.** It was removed from `changePassword`, `listSessions`,
+`revokeOtherSessions`, and `confirmEmailChange`, and no new operation may
+take it. The refresh token is delivered in a cookie scoped to
+`/auth/refresh` and is presented nowhere else, so the parameter could not
+be filled by any conforming client; a signature carrying it describes
+behavior the system does not have.
+
+The caller's own session is resolved instead from the access token the
+caller already presented:
+
+```php
+// :: ARRAY -> ARRAY|NULL
+public function sessionOfActor(array $actor): ?array
+{
+    $jti = $actor['jti'] ?? null;
+    if (!is_string($jti) || $jti === '') { return null; }
+    $record = $this->_refreshTokens->findByAccessJTI($jti);
+    if ($record === null) { return null; }
+    if ((string) $record['user_id'] !== (string) ($actor['sub'] ?? '')) { return null; }
+    return $record;
+}
+```
+
+The binding it reads is written at issue time and nowhere else:
+`startSession` step 5 and `renewSession` step 5 each call
+`$this->_refreshTokens->bindAccessJTI($record['id'],
+$access['claims']['jti'])` after `issue` and before returning, so the
+newest access token always names the newest live record and the binding
+follows a rotation chain forward.
+
+**Every consumer treats a `null` the same way: nothing is spared.**
+
+| Operation | With a record | With `null` |
+|-----------|---------------|-------------|
+| `changePassword` | `revokeAllForUser($user['id'], $now, $mine['id'])` — the caller's chain survives | `revokeAllForUser($user['id'], $now)` — every session, the caller's included |
+| `listSessions` | `current` is `true` on that record and `false` on every other | every summary carries `current: false` |
+| `revokeOtherSessions` | revokes every active record but that one, returning the count | revokes every active record, returning the count |
+| `confirmEmailChange` | *(unreachable — the operation is unauthenticated and has no actor)* | `revokeAllForUser($user['id'], $now)`, unconditionally |
+
+A mismatched `user_id` is treated as `null` rather than as an error: it
+is not reachable without a forged token, and the fail-closed answer is to
+spare nothing. `revokeSession` is untouched by this — it names a session
+by id and its ownership check is against `actor['sub']`, not against the
+caller's own session.
+
+`confirmEmailChange` is the one operation the amendment moves rather than
+rewires. It is unauthenticated, reached by presenting an emailed
+single-use token, so there is no `actor`, no `jti`, and nothing for
+Session Identity to resolve; it therefore revokes **every** session
+unconditionally and takes no input by which one could be spared.
+`revertEmailChange` already did, and is unchanged.
+
+#### `register` performs the same hashing work on every branch
+
+`register`'s collision and resend branches call
+`$this->_hasher->hash($password)` and **discard the result** before
+branching on the existing record's status, so `hash` is invoked exactly
+once per accepted registration attempt whatever branch is taken — fresh,
+pending resend, active collision, or locked collision. The fresh branch
+stores what it hashed; the other three throw it away.
+
+This is not decoration. A password KDF is the dominant cost of the
+operation, so a branch that skips it answers measurably faster, and the
+difference is an account-existence oracle on an unauthenticated endpoint
+— the same oracle `login` closes by verifying against `dummyHash()` on
+its no-user branch. It is audited by **counting invocations of the bound
+hasher**, never by wall-clock measurement: `$hasher->calls('hash') === 1`
+on each branch (see [The recording surface](#the-recording-surface)), and
+Release Gate 4 now names `register` alongside `login`.
+
+#### `name` is bounded at 255, in the four operations that write it
+
+When `name` is present it must be a string of at most **255 characters**,
+measured as Unicode code points — `mb_strlen($name, 'UTF-8') > 255` is
+the rejection — and there is no pattern, no character class, and no
+normalization of any kind. Over-long is `INVALID_ARGUMENT` with a message
+naming `name` and the limit, which the mapping already sends out as 422.
+
+The check lives in the **operations**, all four of them:
+`CTGAuthOps::register`, `CTGAuthOps::updateProfile`,
+`CTGAdminOps::adminCreateUser`, and `CTGAdminOps::adminUpdateUser` — the
+complete set of writers of the field — so the rule holds for a caller
+reaching the core directly and not only for one arriving over HTTP. 255
+is the width `users.name` gives the column, so it is the point past which
+the value cannot be stored at all; without the rule the same input is a
+storage fault surfacing as an unhandled 500 on an authenticated,
+self-inflicted request.
+
+**No endpoint-layer `name` validator is added, and the four `name`
+parameters keep `CTGValidator::string()`.** The design doc permits an
+endpoint validator to bound the same value as an *additional* check, but
+adding one here would turn the specified 422 `INVALID_ARGUMENT` into a
+400 parameter failure keyed `name` for exactly the inputs the conformance
+cases pin at the operation level — a change to the observable status, not
+a second line of defence. See
+[JC-29](#language-specific-decisions).
 
 ### Administration Flows → `Services\CTGAdminOps`
 
@@ -1687,7 +1937,7 @@ it is an `int`. `user_id` on the two membership operations is a
 | `toHTTPError(auth_error, expose?)` | `CTGUserbaseHTTP::toHTTPError(CTGUserbaseError, ?bool): array` |
 | `refreshCookie(token, max_age_seconds)` | `CTGUserbaseCookie::refreshCookie(string, int): string` |
 | `clearRefreshCookie()` | `CTGUserbaseCookie::clearRefreshCookie(): string` |
-| `readRefreshCookie(cookie_header_value)` | `CTGRequest::cookies(CTGUserbaseCookie::NAME): ?string` — see [Cookie handling](#cookie-handling) |
+| `readRefreshCookie(cookie_header_value)` | **is** `CTGRequest::cookies(CTGUserbaseCookie::NAME)`, i.e. `cookies('refresh_token'): ?string` — there is no `CTGUserbaseCookie::readRefreshCookie`, and this library parses no cookie header of its own. api-server's accessor applies the design doc's parsing rules verbatim; see [Cookie handling](#cookie-handling) |
 | Endpoint definitions | one producer method per row, one entry-point file per path — [Endpoint file layout](#endpoint-file-layout) |
 
 `updatePermission` is the one administration operation whose **step
@@ -1968,10 +2218,22 @@ out the same way it was under 6.x.
 
 `verify`:
 
-1. `explode('.', $token)` must yield exactly 3 non-empty segments, and
-   `JWT::urlsafeB64Decode($segments[0])` must `json_decode` to an array —
-   otherwise `TOKEN_MALFORMED`. Base64url handling is the engine's own
-   helper, so no segment codec is written here.
+1. `explode('.', $token)` must yield exactly **three** segments, of
+   which the **header and the payload must be non-empty** — the
+   signature segment may be empty at this step — and
+   `JWT::urlsafeB64Decode($segments[0])` must `json_decode` to an array;
+   otherwise `TOKEN_MALFORMED`. In PHP that is
+   `count($segments) !== 3 || $segments[0] === '' || $segments[1] === ''`,
+   and `$segments[2]` is deliberately not tested. Base64url handling is
+   the engine's own helper, so no segment codec is written here.
+   *Reason the signature is not required to be non-empty here:* a token
+   of three segments with nothing in the third is exactly what an
+   `alg: none` forgery looks like, and it must reach step 2 to be
+   rejected as `TOKEN_ALGORITHM_MISMATCH`. Rejecting it here as malformed
+   would make that outcome unreachable and would report the wrong reason
+   for the most important forgery this service refuses. Nothing is
+   weakened: the signature is still verified at step 4, and an empty one
+   cannot verify.
 2. `$header['alg'] ?? null !== 'HS256'` → `TOKEN_ALGORITHM_MISMATCH`.
    This runs before key selection and before any signature work, so
    `alg: none` and RS256-confusion die here.
@@ -2176,6 +2438,25 @@ implementation that adds one has added surface the design doc does not
 define.
 
 ### Password hashing — `Util\CTGPasswordHasher`
+
+Constructed like every other `Util` citizen, and its configuration map is
+declared here because nothing else in this spec states it:
+
+```php
+CTGPasswordHasher::init([
+    'random'  => Interfaces\RandomSource,   // required — INVALID_ARGUMENT naming it when absent or wrongly typed
+    'algo'    => string|int,                // optional — a password_hash() algorithm constant
+    'options' => array,                     // optional — that algorithm's option array; defaults to []
+]);
+```
+
+`algo` defaults to `PASSWORD_ARGON2ID` where the platform defines it and
+`PASSWORD_BCRYPT` otherwise, resolved once at construction. `random` is
+required even though nothing hashes with it: it is what `dummyHash` is
+built from, and a hasher with no random source could not produce a dummy
+that is a real hash of an unguessable value. The key is not part of the
+library configuration map — like `CTGSodiumSecretCipher`'s `key`, it
+belongs to the binding, which the caller constructs and passes in.
 
 - `hash`: `password_hash($plaintext, PASSWORD_ARGON2ID)` when
   `defined('PASSWORD_ARGON2ID')`, otherwise `PASSWORD_BCRYPT`
@@ -2599,6 +2880,25 @@ An actor in no group receives an empty list, not an error. Both
 `listByGroups([])` and `listByIds([])` return `[]` by contract, so the
 empty case needs no branch of its own.
 
+**`listPermissions` contains a registry read failure; nothing else in
+this library does.** Step 1 assembles the twenty-two reserved entries
+with no storage read at all, because the reserved permissions are defined
+in code and are never rows. Step 2 reads the registry through a private
+`_registeredPermissions()`, which returns `[]` when the port throws — the
+failure is contained in that one step and does not propagate — and step 3
+appends what came back, ordered by name ascending, each with
+`reserved: false`. The containment exists so the part of the answer with
+no storage dependency stays readable when the registry is unavailable,
+and so an administrator diagnosing a broken deployment can still see what
+the system defines for itself. It is **one method wide and must not be
+generalized**: every other operation in this library propagates a storage
+failure unchanged, `listRoles` included, and the conformance cases assert
+both halves — `listPermissions` against a throwing registry **succeeds**
+with exactly the twenty-two reserved entries, `listRoles` against a
+throwing role storage **propagates**. The consequence is stated rather
+than left implicit: a caller cannot distinguish an empty registry from an
+unreachable one by reading this response.
+
 `listRoles` and `listPermissions` do **not** filter. They are targetless,
 so a scoped-only holder of `roles:read` is refused with
 `PERMISSION_DENIED` rather than handed a narrowed list.
@@ -2807,6 +3107,15 @@ CREATE TABLE refresh_tokens (
     revoked_at     BIGINT UNSIGNED     NULL,
     replaced_by_id CHAR(32)            NULL,
     parent_id      CHAR(32)            NULL,
+    -- The session identity binding: the jti of the access token issued
+    -- alongside this record, written by bindAccessJTI at issue time and
+    -- read by findByAccessJTI. CHAR(32) because a jti is
+    -- bin2hex(random->bytes(16)), the same width used_jtis.jti carries.
+    -- NULLable, because the record exists for the instant between insert
+    -- and bind, and because a record minted before this column existed
+    -- carries none — which Session Identity treats as "cannot identify
+    -- the caller" and therefore as sparing nothing.
+    access_jti     CHAR(32)            NULL,
     user_agent     VARCHAR(512)        NULL,
     ip             VARCHAR(45)         NULL,
     created_at     BIGINT UNSIGNED NOT NULL,
@@ -2815,7 +3124,13 @@ CREATE TABLE refresh_tokens (
     UNIQUE KEY uq_refresh_hash (token_hash),
     UNIQUE KEY uq_refresh_parent (parent_id),
     KEY idx_refresh_user (user_id, revoked_at, expires_at),
-    KEY idx_refresh_replaced (replaced_by_id)
+    KEY idx_refresh_replaced (replaced_by_id),
+    -- findByAccessJTI searches the whole table by exact string equality,
+    -- on every "all sessions except mine" call. A plain index, not
+    -- UNIQUE: a jti is unique by construction, but uniqueness here would
+    -- be a constraint the schema cannot usefully enforce over NULLs and
+    -- would turn a re-bind into a write failure rather than a no-op.
+    KEY idx_refresh_access_jti (access_jti)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE one_time_tokens (
@@ -2968,7 +3283,8 @@ which of the two shapes is underneath.
 
 | Concern | Approach |
 |---------|----------|
-| Id generation | `bin2hex($random->bytes(16))` inside the storage class, for `users`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `permissions`. `roles` is keyed by `name`; `used_jtis` by `jti`; `login_attempts` and **`user_groups`** use `AUTO_INCREMENT`. Group ids are the one identifier the design doc types as an `int` and requires storage to assign, so `GroupStorage::insert` returns `(int) $db->lastInsertId()` — never a random hex id, and never a caller-supplied value. `user_group_members` has no surrogate id; its key is the pair. |
+| Time | The bound `Clock`. `$this->_clock->now()` is the only time source in this namespace, and only three statements need one (`users.removeRoleFromAll`, `user_groups.removeRoleFromAll`, `recovery_codes.replaceAllForUser`); every other timestamp arrives as an `at` argument. All nine classes take the binding regardless — the uniform construction shape, and what makes Release Gate 1's grep for `time()` a whole-namespace assertion rather than a per-class one. |
+| Id generation | `bin2hex($random->bytes(16))` inside the storage class, for `users`, `refresh_tokens`, `one_time_tokens`, `recovery_codes`, `permissions` — **minted only when the record handed to `insert` carries no `id`, or an empty one.** A non-empty supplied id is kept and returned, which is what lets a fixture name the rows it seeded; the memory doubles do the same, and the two must agree. `roles` is keyed by `name`; `used_jtis` by `jti`; `login_attempts` and **`user_groups`** use `AUTO_INCREMENT`. Group ids are the one identifier the design doc types as an `int` and requires storage to assign, so `GroupStorage::insert` returns `(int) $db->lastInsertId()` — never a random hex id, and never a caller-supplied value. `user_group_members` has no surrogate id; its key is the pair. |
 | JSON list columns | `users.roles`, `roles.permissions`, and `user_groups.roles`: `json_encode` of a **list**; decoded with `json_decode($v, true)` and `array_values`. JSON arrays preserve order, which the doc requires ("leaving that role's other permissions and their order unchanged"). `group_ids` is **not** among them — it is assembled from the junction, below. |
 | `group_ids` element type | Entries are cast to `int` **in the storage class** — `(int) $row['group_id']`. PDO returns integer columns as strings under some drivers, and `hasPermissionOver` intersects that list against the token's, so a `"7"` would silently fail to overlap `7`. One guard, at the boundary. See [JC-19](#language-specific-decisions). |
 | `group_ids` assembly | A **second query**, never a `JSON_ARRAYAGG` or `GROUP_CONCAT` in the row query: `SELECT user_id, group_id FROM user_group_members WHERE user_id IN (…) ORDER BY user_id, group_id ASC`, grouped in PHP. `JSON_ARRAYAGG`'s element order is unspecified in MySQL 8.0 and cannot be pinned with `ORDER BY`, and a `group_ids` whose order varies between reads makes `effectiveRoles`'s output order — which conformance cases assert exactly — non-deterministic. `findById` / `findByEmail` issue the same query for one id. `list` and `listByGroups` issue it once for the whole page, so a page costs two round trips regardless of its size. A user with no rows gets `[]`, never a missing key. |
@@ -2983,12 +3299,16 @@ which of the two shapes is underneath.
 | `removeGroupFromAll` | `DELETE FROM user_group_members WHERE group_id = ?`, returning the affected-row count — which is exactly the number of user records changed, because the primary key makes at most one row per (user, group). One statement, one round trip, no read-modify-write, and no ordering concern: removing an edge cannot disturb the order of the edges that remain. |
 | `removeGroupFromAll` vs the FK | `fk_members_group ON DELETE CASCADE` already removes those rows when the group row is deleted, so in MySQL the explicit call is redundant. **It is still normative and still called.** `CTGAdminOps::deleteGroup` issues `users.removeGroupFromAll($id)` **before** `groups.delete($id)`, so the count is observed while the rows are still there; the port method is the contract every storage binding implements, `CTGMemoryUserStorage` has no referential integrity and needs it, and the design doc pins a conformance case that counts the call exactly once. Reordering the two — or dropping the call because the FK covers it — makes the count zero and the case fail, which is the case doing its job. |
 | Membership writes | `users.update($id, ['group_ids' => $new])` reconciles the junction inside one transaction: `DELETE FROM user_group_members WHERE user_id = ? AND group_id NOT IN (…)` then `INSERT IGNORE INTO user_group_members (user_id, group_id) VALUES …`. `INSERT IGNORE` is what makes a re-add a no-op at the storage layer, and the composite primary key is what makes `INSERT IGNORE` correct rather than lossy. The operation layer still returns before calling `update` at all on an idempotent no-op, so `calls('update') === 0` holds — the storage-level idempotence is a second line, not the first. A `$new` of `[]` deletes every row for the user; `NOT IN ()` is a syntax error, so the empty case is an unconditional `DELETE … WHERE user_id = ?` with no second clause. **`INSERT IGNORE` downgrades foreign-key violations to warnings**, so a `group_id` naming no group would be silently dropped rather than refused. That is unreachable through the library — every membership write is downstream of `addGroupMember`/`removeGroupMember`, which load the group by id and refuse with `GROUP_NOT_FOUND` or `PERMISSION_DENIED` before any write — but it is worth knowing that the constraint is not the thing refusing it, the operation is. A caller writing the junction directly gets no error and no row. |
-| `GroupStorage.removeRoleFromAll` | The `users.removeRoleFromAll` statement with `user_groups` in place of `users` — **including the bound LIKE-escape argument, and the same escape character**. Group role lists hold role names, which legally contain `_`, so the hazard below applies to this statement identically and for the same reason. |
+| `GroupStorage.removeRoleFromAll` | The `users.removeRoleFromAll` statement with `user_groups` in place of `users` — **including the inline LIKE-escape literal, and the same escape character**. Group role lists hold role names, which legally contain `_`, so the hazard below applies to this statement identically and for the same reason. |
 | `GroupStorage.list` / `listByIds` | `ORDER BY name ASC`. `listByIds` is `WHERE id IN (…)` with one placeholder per id, in the same name order; an empty input returns `[]` without a query. |
 | `GroupStorage.delete` | `DELETE FROM user_groups WHERE id = ?`. `fk_members_group` removes any surviving membership rows, which after `deleteGroup`'s explicit cascade is none — the constraint is the backstop for a row written outside this library, not the mechanism. |
-| `removeRoleFromAll` | One statement, one round trip, **four** bound values — see [the escaping hazard](#json_search-is-a-like-match) below for why `JSON_SEARCH`'s escape argument is not optional and why it is bound rather than written into the SQL. `'one'` is sufficient because a user's role list is deduplicated, so a name appears at most once. Returns the affected-row count. |
+| `removeRoleFromAll` | One statement, one round trip, **three** bound values and one inline `'&#124;'` escape literal — see [the escaping hazard](#json_search-is-a-like-match) below for why `JSON_SEARCH`'s escape argument is not optional and why it is a literal rather than a placeholder (MySQL refuses the placeholder). `'one'` is sufficient because a user's role list is deduplicated, so a name appears at most once. Returns the affected-row count. |
 | `countFailuresSince` | `WHERE identifier = ? AND success = 0 AND created_at >= ? AND created_at > COALESCE((SELECT MAX(created_at) FROM login_attempts WHERE identifier = ? AND success = 1), 0)` — strictly more recent than the last success, per the contract's stated semantics. The in-memory double uses the identical strict comparison. **The strict `>` is a deliberate reading of "since the last success", and it decides the same-second case:** a failure recorded in the same whole second as a success is **not** counted. Timestamps are whole seconds ([JC-10](#language-specific-decisions)), so a failed attempt immediately following a success within one second is indistinguishable from one preceding it, and the two readings differ. `>` was chosen because the alternative counts a failure that may have happened *before* the success against the user, which is a lockout the operator cannot explain. Both bindings must agree, which is why the double's comparison is named here rather than left to whatever the implementation happens to write. |
 | `rotateRefreshToken` atomicity | `UNIQUE KEY uq_refresh_parent (parent_id)`. Two concurrent rotations of one token both attempt a successor with the same `parent_id`; exactly one insert survives, and the loser re-reads the presented record, finds it revoked, and takes the reuse path. This is the doc's "unique constraint on `parent_id`" option, made concrete. |
+| `OneTimeTokenStorage.markUsed` | **A conditional UPDATE, and its affected-row count is the return value.** `UPDATE one_time_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL` — `$this->_db->execute(...)` returns the rows changed, which is `1` when this call spent the token and `0` when it was already spent or the id names nothing. No read, no `SELECT … FOR UPDATE`, no transaction: the predicate and the write are one statement, which is what makes single-use true rather than merely likely. The `used_at` a losing caller carries is never written, so the timestamp on the record stays the one the caller that actually spent it wrote. |
+| `UsedJTIStorage.markConsumed` | The same shape over the JTI ledger: `UPDATE used_jtis SET consumed_at = ? WHERE jti = ? AND consumed_at IS NULL`, returning the affected-row count — `1` for the caller that claimed the identifier, `0` for every later caller and for an unknown jti. The `PRIMARY KEY (jti)` makes the row unique; the `consumed_at IS NULL` predicate is what makes the claim exclusive. |
+| `RefreshTokenStorage.bindAccessJTI` / `findByAccessJTI` | `UPDATE refresh_tokens SET access_jti = ? WHERE id = ?` and `SELECT * FROM refresh_tokens WHERE access_jti = ? LIMIT 1`, the latter driving from `idx_refresh_access_jti`. The read searches the **whole table** and applies no `user_id`, `revoked_at`, or `expires_at` predicate — ownership is the caller's check (`sessionOfActor` step 3), and a revoked or expired record still being returned is correct: the caller is asking which record its token named, not whether that record is live. |
+| Transactions | **Raw `START TRANSACTION` / `COMMIT` / `ROLLBACK` through `$this->_db->execute()`**, wrapped in `try`/`catch` with the `ROLLBACK` in the catch and a re-throw after it. A storage class is handed a `CTGDB`, and `CTGDB` exposes no transaction handle and no `CTGDBConn` — there is no `begin()`/`commit()` API to call, so the statements are the API. Every multi-statement storage operation uses this form: `users.update` reconciling the junction, `replaceAllForUser`, `renameInRoles`, `removeFromRoles`, and `revokeChain`. |
 | `revokeChain` | **Two statements inside one transaction**, not one. First a recursive-CTE `SELECT` collecting the transitive closure over `parent_id`/`replaced_by_id` in both directions, read into PHP; then `UPDATE … SET revoked_at = ? WHERE id IN (…) AND revoked_at IS NULL` with one bound placeholder per collected id. It is two statements because `WITH RECURSIVE … UPDATE` — a CTE feeding an `UPDATE` in a single statement — is **MariaDB 10.6+** and would raise the engine floor for this one cascade; MySQL 8.0 supports it but the floor has to hold for both. The transaction is what makes the pair atomic, and it is required for that reason rather than for the read. Returns the number of rows **this call** actually revoked; already-revoked members count as chain membership but not toward the return value, which is why the `revoked_at IS NULL` predicate is on the `UPDATE` and not on the `SELECT`. |
 | `renameInRoles` / `removeFromRoles` | Inside one transaction: `SELECT name, permissions FROM roles WHERE JSON_CONTAINS(permissions, JSON_QUOTE(?)) FOR UPDATE`, rewrite each list in PHP preserving order, write back. The row locks are what make a partial cascade unreachable, which is why the doc made these storage operations instead of an operation-layer loop. |
 | `findByHash` (recovery codes) | `SELECT … WHERE user_id = ? AND code_hash = ?` with **no** `used_at` predicate. The unused-only variant is gone from the contract: an unused-only lookup returns null for both "never issued" and "already spent" and collapses the distinction `RECOVERY_CODE_INVALID` and `RECOVERY_CODE_ALREADY_USED` exist to draw. **Test-author note:** `uq_recovery_user_hash` is a real uniqueness constraint, so a scripted random source that emits the same octets twice inside one `generate()` produces two identical code hashes and the second insert fails. Script distinct octets per code, or the failure looks like a storage bug rather than a fixture bug. |
@@ -3018,30 +3338,36 @@ The statement is therefore:
 
 ```sql
 UPDATE users
-   SET roles      = JSON_REMOVE(roles, JSON_UNQUOTE(JSON_SEARCH(roles, 'one', ?, ?))),
+   SET roles      = JSON_REMOVE(roles, JSON_UNQUOTE(JSON_SEARCH(roles, 'one', ?, '|'))),
        updated_at = ?
  WHERE JSON_CONTAINS(roles, JSON_QUOTE(?))
 ```
 
-Four bound values, in this order:
+**Three** bound values and one SQL literal, in this order:
 
 | # | Value | Consumed by |
 |---|-------|-------------|
 | 1 | the role name **escaped** — every `&#124;`, `%`, and `_` prefixed with `&#124;` | `JSON_SEARCH`'s pattern |
-| 2 | the one-character string `&#124;` (a pipe) | `JSON_SEARCH`'s escape-character argument |
-| 3 | `updated_at` | the `SET` |
-| 4 | the role name **unescaped** | `JSON_CONTAINS`, an exact-equality test that takes the literal |
+| — | the one-character SQL literal `'&#124;'`, written into the statement text | `JSON_SEARCH`'s escape-character argument |
+| 2 | `updated_at` | the `SET` |
+| 3 | the role name **unescaped** | `JSON_CONTAINS`, an exact-equality test that takes the literal |
 
-- **The escape character is a pipe, `|`, not a backslash, and it is
-  bound rather than written into the SQL.** Both halves of that matter. A `'\\'`
-  literal in the statement text means different things under different
-  `sql_mode` settings — `NO_BACKSLASH_ESCAPES` changes how the server
-  reads backslashes in string literals — and it is additionally
+- **The escape character is a pipe, `|`, not a backslash — and it is a
+  literal in the statement text, not a bound parameter.** The literal is
+  not a preference: **MySQL refuses the placeholder there.**
+  `JSON_SEARCH`'s escape-character argument must be a constant the server
+  can read while preparing the statement, so a `?` in that position is a
+  syntax error at prepare time and the statement never runs. An earlier
+  revision of this spec bound it, which was unimplementable as written;
+  this row is the correction. The pipe is still the right character for
+  the reason it always was: a `'\\'` literal means different things under
+  different `sql_mode` settings — `NO_BACKSLASH_ESCAPES` changes how the
+  server reads backslashes in string literals — and it is additionally
   double-escaped by the time it has been through a PHP string, a SQL
   literal, and LIKE, which is three layers to get right in a value one
-  character long. A bound parameter is delivered to the server verbatim
-  whatever `sql_mode` is set, and a pipe has no meaning in any of the three
-  layers, so there is nothing to escape and nothing to read twice.
+  character long. A pipe has no meaning in any of the three, so there is
+  nothing to escape and nothing to read twice, and writing it inline
+  costs nothing a bound value would have bought.
 - A pipe is safe to *use* as the escape character because it cannot
   appear in a role name (`/^[a-z0-9][a-z0-9_-]{0,63}$/`). It is nonetheless
   escaped in value 1 alongside `%` and `_`, because `removeRoleFromAll`
@@ -3059,8 +3385,8 @@ it is gone. The conformance case that catches its removal: register roles
 afterwards, and `modifiedIds()` must not contain their id.
 
 `CTGMySQLGroupStorage::removeRoleFromAll` is the **same statement over
-`user_groups`**, with the same four bound values in the same order and
-the same pipe escape character. Both statements must use the same escape
+`user_groups`**, with the same three bound values in the same order and
+the same inline `'|'` escape literal. Both statements must use the same escape
 character: a group's `roles` list holds role names, a group conferring
 `opsxrole` must survive `deleteRole('ops_role')` untouched, and two
 statements matching the same values by two different rules is a
@@ -3236,21 +3562,55 @@ collide: the wiring file is one directory above the document root, and
 the entry point reaches it as `dirname(__DIR__, 2) . '/bootstrap.php'`.
 
 The producer classes carry the same 28 names, path-derived and prefixed:
+`CTGUserbase` + the path segments in `PascalCase` with acronyms
+uppercased (`MFA`), the query parameter contributing nothing to the name.
+A method is named for its verb and nothing else, so `compose()`'s
+argument list reads as the table row it implements. **All twenty-eight
+are named here** — the rule alone left four of them ambiguous, and a
+producer whose name a reader has to derive is a producer an entry point
+can name wrongly:
 
 | Path | Class | Methods |
 |------|-------|---------|
+| `/auth/register` | `CTGUserbaseAuthRegister` | `POST` |
+| `/auth/verify-email` | `CTGUserbaseAuthVerifyEmail` | `POST` |
 | `/auth/login` | `CTGUserbaseAuthLogin` | `POST` |
+| `/auth/refresh` | `CTGUserbaseAuthRefresh` | `POST` |
+| `/auth/logout` | `CTGUserbaseAuthLogout` | `POST` |
 | `/auth/mfa/verify` | `CTGUserbaseAuthMFAVerify` | `POST` |
+| `/password/forgot` | `CTGUserbasePasswordForgot` | `POST` |
+| `/password/reset` | `CTGUserbasePasswordReset` | `POST` |
+| `/mfa/setup` | `CTGUserbaseMFASetup` | `POST` |
+| `/mfa/confirm` | `CTGUserbaseMFAConfirm` | `POST` |
+| `/mfa/disable` | `CTGUserbaseMFADisable` | `POST` |
 | `/me` | `CTGUserbaseMe` | `GET`, `PATCH` |
+| `/me/password` | `CTGUserbaseMePassword` | `POST` |
+| `/me/email` | `CTGUserbaseMeEmail` | `POST` |
 | `/me/email/confirm` | `CTGUserbaseMeEmailConfirm` | `POST` |
+| `/me/email/revert` | `CTGUserbaseMeEmailRevert` | `POST` |
+| `/me/sessions` | `CTGUserbaseMeSessions` | `GET`, `DELETE` |
+| `/me/session?id=` | `CTGUserbaseMeSession` | `DELETE` |
+| `/admin/bootstrap` | `CTGUserbaseAdminBootstrap` | `POST` |
+| `/admin/users` | `CTGUserbaseAdminUsers` | `GET`, `POST` |
 | `/admin/user?id=` | `CTGUserbaseAdminUser` | `GET`, `PATCH`, `DELETE` |
+| `/admin/roles` | `CTGUserbaseAdminRoles` | `GET`, `POST` |
+| `/admin/role?name=` | `CTGUserbaseAdminRole` | `PUT`, `DELETE` |
+| `/admin/groups` | `CTGUserbaseAdminGroups` | `GET`, `POST` |
+| `/admin/group?id=` | `CTGUserbaseAdminGroup` | `GET`, `PATCH`, `DELETE` |
 | `/admin/group/member?id=&user_id=` | `CTGUserbaseAdminGroupMember` | `POST`, `DELETE` |
+| `/admin/permissions` | `CTGUserbaseAdminPermissions` | `GET`, `POST` |
+| `/admin/permission?name=` | `CTGUserbaseAdminPermission` | `PUT`, `DELETE` |
 
-— and so on for the remaining twenty-two, by the same rule: `CTGUserbase`
-+ the path segments in `PascalCase` with acronyms uppercased (`MFA`), the
-query parameter contributing nothing to the name. A method is named for
-its verb and nothing else, so `compose()`'s argument list reads as the
-table row it implements.
+Twenty-eight classes, forty-one methods — the design doc's endpoint table
+row for row. `CTGUserbaseMeSessions` (plural, the collection) and
+`CTGUserbaseMeSession` (singular, the item) differ by one character and
+bind different verbs at different paths; so do `CTGUserbaseAdminGroups` /
+`CTGUserbaseAdminGroup`, `CTGUserbaseAdminRoles` /
+`CTGUserbaseAdminRole`, `CTGUserbaseAdminUsers` / `CTGUserbaseAdminUser`,
+and `CTGUserbaseAdminPermissions` / `CTGUserbaseAdminPermission`. That is
+the singular-path convention under [Item endpoints](#item-endpoints)
+carried into the class names, and it is exactly why the list is written
+out.
 
 ### Endpoint shape
 
@@ -3660,7 +4020,37 @@ per-request state exists anywhere in this library.
   sets; login (`true`) sets nothing; `/auth/mfa/verify` sets;
   `/auth/refresh` reads then sets, and **clears** on
   `REFRESH_TOKEN_REUSED`; `/auth/logout` reads then clears;
-  `/me/email/revert` clears; everything else leaves it alone.
+  **`/me/email/confirm` and `/me/email/revert` clear**; everything else
+  leaves it alone.
+- **The general rule behind that table: an operation that revokes every
+  session of the user clears the refresh cookie on its response.** The
+  table names where that happens today; the rule is what governs, so an
+  endpoint added later whose operation revokes everything clears the
+  cookie without needing a row. `/me/email/confirm` joins the list
+  because `confirmEmailChange` now revokes every session — it is the
+  amendment's consequence, not a new special case. After a
+  revoke-everything the stored value names a dead record, so leaving it
+  in place buys the client nothing and costs it a guaranteed-failing
+  refresh plus a live-looking credential in the browser.
+  `CTGUserbaseMeEmailConfirm::POST` therefore emits the clearing
+  directive on its success response, in the same header shape
+  `CTGUserbaseMeEmailRevert::POST` and `CTGUserbaseAuthLogout::POST`
+  already use:
+
+  ```php
+  return $http->success(
+      $http->auth()->confirmEmailChange(['token' => $request->params('token')]),
+      200,
+      ['Set-Cookie' => CTGUserbaseCookie::clearRefreshCookie()]
+  );
+  ```
+
+  **The directive is emitted whether or not the request carried a
+  cookie.** These paths are outside `Path=/auth/refresh`, so a browser
+  will usually send none, and a clearing directive against a cookie that
+  was never sent is correct and harmless. All three clearing endpoints
+  emit **byte-identical** directives, because `clearRefreshCookie` is one
+  total function of no arguments.
 - The reuse path is the one failure that carries a header:
 
   ```php
@@ -3850,30 +4240,72 @@ exactly. Two envelope shapes come out of it:
                                  'message' => 'Insufficient permissions']]
 ```
 
-| Error types | Status | `envelope` |
-|-------------|--------|-----------|
-| the ten `TOKEN_*` verification failures | 401 | `"Authorization token required"` (string) |
-| `REFRESH_TOKEN_UNKNOWN`, `REFRESH_TOKEN_EXPIRED`, `REFRESH_TOKEN_REUSED` | 401 | `"Authorization token required"` (string) |
-| `PERMISSION_DENIED` | 403 | `"Insufficient permissions"` |
-| `INVALID_CREDENTIALS` | 403 | `"Invalid credentials"` |
-| `ACCOUNT_LOCKED` | 403 | `"Account locked"` |
-| `ACCOUNT_PENDING` | 403 | `"Email address not verified"` |
-| `MFA_REQUIRED` | 403 | `"Second factor required"` |
-| `MFA_TOKEN_CONSUMED`, `MFA_ATTEMPTS_EXCEEDED` | 403 | `"Re-authentication required"` |
-| `TOTP_CODE_INVALID`, `TOTP_CODE_REPLAYED`, `RECOVERY_CODE_INVALID`, `RECOVERY_CODE_ALREADY_USED` | 403 | `"Invalid code"` |
-| `TOO_MANY_ATTEMPTS` | 403 | `"Too many attempts"` (+ `details.retry_after`) |
-| `TOTP_NOT_ENABLED`, `TOTP_ALREADY_ENABLED`, `TOTP_SETUP_NOT_STARTED`, `EMAIL_CHANGE_NOT_PENDING` | 409 | the type name as the message |
-| `EMAIL_ALREADY_IN_USE` | 409 | `"Email address unavailable"` |
-| `ROLE_ALREADY_EXISTS` | 409 | `"Role already exists"` |
-| `GROUP_ALREADY_EXISTS` | 409 | `"Group already exists"` |
-| `ROLE_RESERVED` | 409 | `"Role is reserved"` |
-| `PERMISSION_ALREADY_EXISTS` | 409 | `"Permission already exists"` |
-| `PERMISSION_RESERVED` | 409 | `"Permission is reserved"` |
-| `ADMIN_EXISTS` | 409 | `"Already initialized"` |
-| `RESET_TOKEN_*`, `VERIFICATION_TOKEN_*` | 422 | `"Invalid or expired token"` |
-| `EMAIL_INVALID`, `PASSWORD_TOO_SHORT`, `PASSWORD_TOO_LONG`, `PASSWORD_POLICY_VIOLATION`, `INVALID_ARGUMENT` | 422 | the error's own `msg` (+ `details.failed`) |
-| `USER_NOT_FOUND`, `SESSION_NOT_FOUND`, `SESSION_NOT_OWNED`, `ROLE_NOT_FOUND`, `PERMISSION_NOT_FOUND`, `GROUP_NOT_FOUND` | 404 | `"Resource not found"` |
-| `SIGNING_KEY_INVALID` | 500 | `"Internal error"` |
+| Error types | Status | Wire `type` | `envelope` |
+|-------------|--------|-------------|-----------|
+| the ten `TOKEN_*` verification failures | 401 | *(none — the envelope is a plain string)* | `"Authorization token required"` (string) |
+| `REFRESH_TOKEN_UNKNOWN`, `REFRESH_TOKEN_EXPIRED`, `REFRESH_TOKEN_REUSED` | 401 | *(none — the envelope is a plain string)* | `"Authorization token required"` (string) |
+| `PERMISSION_DENIED` | 403 | its own | `"Insufficient permissions"` |
+| `INVALID_CREDENTIALS` | 403 | its own | `"Invalid credentials"` |
+| `ACCOUNT_LOCKED` | 403 | its own | `"Account locked"` |
+| `ACCOUNT_PENDING` | 403 | its own | `"Email address not verified"` |
+| `MFA_REQUIRED` | 403 | its own | `"Second factor required"` |
+| `MFA_TOKEN_CONSUMED`, `MFA_ATTEMPTS_EXCEEDED` | 403 | its own | `"Re-authentication required"` |
+| `TOTP_CODE_INVALID`, `TOTP_CODE_REPLAYED`, `RECOVERY_CODE_INVALID`, `RECOVERY_CODE_ALREADY_USED` | 403 | its own | `"Invalid code"` |
+| `TOO_MANY_ATTEMPTS` | 403 | its own | `"Too many attempts"` (+ `details.retry_after`) |
+| `TOTP_NOT_ENABLED`, `TOTP_ALREADY_ENABLED`, `TOTP_SETUP_NOT_STARTED`, `EMAIL_CHANGE_NOT_PENDING` | 409 | its own | the type name as the message |
+| `EMAIL_ALREADY_IN_USE` | 409 | its own | `"Email address unavailable"` |
+| `ROLE_ALREADY_EXISTS` | 409 | its own | `"Role already exists"` |
+| `GROUP_ALREADY_EXISTS` | 409 | its own | `"Group already exists"` |
+| `ROLE_RESERVED` | 409 | its own | `"Role is reserved"` |
+| `PERMISSION_ALREADY_EXISTS` | 409 | its own | `"Permission already exists"` |
+| `PERMISSION_RESERVED` | 409 | its own | `"Permission is reserved"` |
+| `ADMIN_EXISTS` | 409 | its own | `"Already initialized"` |
+| `RESET_TOKEN_*`, `VERIFICATION_TOKEN_*` | 422 | its own | `"Invalid or expired token"` |
+| `EMAIL_INVALID`, `PASSWORD_TOO_SHORT`, `PASSWORD_TOO_LONG`, `PASSWORD_POLICY_VIOLATION`, `INVALID_ARGUMENT` | 422 | its own | the error's own `msg` (+ `details.failed`) |
+| `USER_NOT_FOUND`, `SESSION_NOT_FOUND`, `ROLE_NOT_FOUND`, `PERMISSION_NOT_FOUND`, `GROUP_NOT_FOUND` | 404 | its own | `"Resource not found"` |
+| `SESSION_NOT_OWNED` | 404 | **`SESSION_NOT_FOUND`** | `"Resource not found"` |
+| `SIGNING_KEY_INVALID` | 500 | its own | `"Internal error"` |
+
+**The wire type is `WIRE_TYPES[$e->type] ?? $e->type`, and the map holds
+exactly one entry.** The rule it satisfies is the design doc's: *the type
+field must not discriminate what the status was chosen to hide.* Wherever
+the doc picks a status so that two outcomes are indistinguishable, the
+two must also carry the same reported type and the same client message —
+a distinction removed from the status and reinstated in the type has not
+been removed, only moved to a field a client reads just as easily.
+
+The rule reaches two places, and only one of them needs a map entry:
+
+- `SESSION_NOT_OWNED` is reported as `SESSION_NOT_FOUND`, at the same
+  status, with the same message and the same absent `details`. The two
+  responses are **byte-identical**, which is what the 404 was chosen for:
+  a caller cannot probe for session ids belonging to other accounts.
+- A scoped-only actor's two refusals — naming a target outside its span
+  and naming a target that does not exist — are already **one** error
+  (`PERMISSION_DENIED`, thrown by `_requireOver` on both branches) at one
+  status with one message, so they already carry one wire type and need
+  no entry. This column is where the Missing-Target Rule is satisfied
+  rather than merely intended.
+
+**The collapse happens here and nowhere earlier.** `revokeSession` still
+throws `SESSION_NOT_OWNED`; application code catching a
+`CTGUserbaseError` still sees `SESSION_NOT_OWNED`; anything logged
+server-side still records it. `WIRE_TYPES` is read at exactly one point
+— building the map-shaped envelope inside `toHTTPError` — and the thrown
+error object is never rewritten. Diagnostic precision is confined to the
+side of the trust boundary entitled to it, the same division `details`
+and the internal message already follow.
+
+**`GROUP_NOT_FOUND` and `USER_NOT_FOUND` are not a hiding pair, and must
+not be collapsed into one.** They share a status, a message, and an
+absent `details`, so they are identical in everything the status was
+chosen to make identical — but they keep their own wire types. Nothing is
+being hidden between them: a caller knows which kind of resource it
+addressed, and neither type says anything about a record the caller may
+not see. The identity to assert for that pair is **status, message, and
+`details`**, not byte equality of the envelope. The collapse applies only
+where the status was picked to hide something, which is `SESSION_NOT_OWNED`
+alone.
 
 `details` is included in the map-shaped envelope **only** when `expose`
 resolves true; `expose` defaults to the constructor's
@@ -3887,12 +4319,15 @@ same condition either way. `toHTTPError`'s `$expose` parameter is
 therefore still meaningful and still asserted directly by the conformance
 cases; it is `failure()` that stopped being the gate.
 
-`GROUP_NOT_FOUND`'s 404 response is **byte-identical** to
-`USER_NOT_FOUND`'s in both `expose_error_details` settings, because
-neither carries `details`. That identity is load-bearing: it is half of
-what makes a scoped actor's 403 and a global actor's 404 the only two
-observable outcomes, with nothing in either distinguishing which record
-was missing.
+`GROUP_NOT_FOUND`'s 404 response is identical to `USER_NOT_FOUND`'s in
+**status, message, and `details`** — neither carries `details`, in either
+`expose_error_details` setting — and differs only in the wire `type`,
+which names the kind of resource the caller itself addressed. That
+identity is load-bearing: it is half of what makes a scoped actor's 403
+and a global actor's 404 the only two observable outcomes, with nothing
+in either distinguishing which record was missing. It is deliberately
+**not** the byte-identity `SESSION_NOT_OWNED` and `SESSION_NOT_FOUND`
+have, for the reason the wire-type rule gives.
 
 `toHTTPError` must return a status for **every** one of the 53 types
 (conformance: "no error type maps to nothing"). Any type not listed above
@@ -3911,7 +4346,9 @@ split and the mail-event constants and remain flagged for ruling; JC-19
 through JC-23 arise from the groups and scoped-roles amendment and have
 been ruled; JC-24 through JC-27 arise from the rebind to
 `ctg-php-api-server` 2.0.0 and are recorded in full in
-`DECISIONS-08-22-26.md`. Rows are in numeric order; a number is never
+`DECISIONS-08-22-26.md`; JC-29 through JC-31 arise from the design doc's
+Amendments (2026-08-23) and are recorded there under
+`## Spec amendment (2026-08-23)`. Rows are in numeric order; a number is never
 reused, so JC-7's withdrawal and JC-12's and JC-13's removal stay visible
 as strikethroughs rather than being reclaimed. **JC-12 is partly
 reinstated as JC-24** — the 2.0 surface answered most of what it recorded
@@ -3947,6 +4384,9 @@ and left one case standing.
 | **JC-28** | `firebase/php-jwt` is pinned `^7.0`, and 7.x decides three things 6.x did not | CVE-2025-45769 covers all of `<7.0.0`, so the original `^6.10` pin was a published-advisory range and composer 2.10 refuses it. 7.x then enforces a 32-octet HMAC key floor (the doc's own construction rule, so unreachable here), rejects a non-numeric `nbf` supplied through `extra_claims` at `encode` (mapped to `INVALID_ARGUMENT`), and rejects a non-numeric `iat`/`nbf`/`exp` inside `decode` **before** the signature check — the one literal departure from the doc's presence-only step 5, unreachable because `issue` cannot produce such a token and reaching the payload requires a keyring secret. | Jwt → constructor step 3, verify step 5; Adaptation Notes → JWT engine |
 | **JC-27** | The auth scope is a property of the **path**, expressed as the entry point's choice of verifier | A 2.0 server has exactly one `onAuth`, and this library needs two token scopes. It gets them for free: `mfa_pending` is accepted at `/auth/mfa/verify` and nowhere else, that path binds one method, and each path is its own server — so `buildServerConfig($deployment, 'mfa_pending')` in that one entry point is the whole mechanism. No handler or operation performs a scope check, which keeps every wrong-scope token indistinguishable from a missing one at the gate, as the doc requires. | Endpoint Layer → Authorization; Token scopes |
 | **JC-23** | `group_ids`'s ascending-by-id order is **not** a spec decision — the design doc mandates it. The only latitude taken is *how*: `ORDER BY group_id ASC` on the assembly query rather than a `position` column on the junction | The doc's set rule states membership is a set rendered "ascending by id, duplicates removed", and pins the case `resolveGrants(["reader"], [5, 1])` → `[1, 5]`. So enrolment order is not a thing this binding gives up; it is a thing the doc does not have. What is genuinely open is where the ordering comes from, and a `position` column is refused: it would store an order nothing reads, need maintaining on every membership write, and make two rows disagree with the canonical form `resolveGrants` produces anyway. `ORDER BY group_id ASC` produces the canonical order at the source, so no layer above storage ever sees another one. `CTGMemoryUserStorage` sorts identically, so the two bindings cannot disagree. | `resolveGrants` → The set rule; `effectiveRoles` (group order determines role order) |
+| **JC-29** | The 255-character `name` rule is enforced in the four operations only; no endpoint-layer `name` validator is added and the four `name` parameters keep `CTGValidator::string()` | The design doc permits an endpoint validator as an *additional* check and forbids it as a substitute. Adding one here would convert the specified 422 `INVALID_ARGUMENT` into a 400 parameter failure keyed `name` for exactly the input the conformance cases pin at the operation level — a change to the observable status rather than a second line of defence. The core check is the rule; nothing upstream may be assumed to have done it. | Validation Rules → User Display Name |
+| **JC-30** | The wire-type collapse is a constant map, `CTGUserbaseHTTP::WIRE_TYPES`, read at one point inside `toHTTPError` | The doc states the collapse as a column of a table and a rule; a map keyed by internal type is the table, and putting it beside `MAPPING` and `AUTH_TYPES` keeps every fact about the error boundary in one class as data rather than as a branch. One entry today (`SESSION_NOT_OWNED`); a second one is an entry, not a code change. It is read at emission and never earlier, which is what keeps the thrown error's precise type intact for internal consumers. | Error-to-HTTP Mapping → wire type; the Missing-Target Rule |
+| **JC-31** | The doubles' arrangement surface for the conditional writes is `forceUnchanged(bool $on = true): static` on `CTGMemoryOneTimeTokenStorage` and `CTGMemoryUsedJTIStorage` | The doc requires the doubles to be able to report `0` from the write while the read still shows the record unspent, and names no method for it. One boolean per double is enough because each has exactly one conditional write, and `static` return keeps it chainable like `throwOn` and `set`/`advance`. | Test Doubles (amended); One-Time Tokens and Single-Use JTI conformance cases |
 
 ---
 
@@ -4100,8 +4540,25 @@ this amendment and are the ones a PHP implementation can fail quietly:
   which assign the reserved role fixed in code and **no group**; the
   four cascades are downstream of their own operation's check.
 
-The rest are unchanged, in particular: grep for `time()`,
-`random_bytes`, `random_int`, and `mt_rand` and expect hits only inside
+Two more are changed by the 2026-08-23 amendments and are the ones this
+binding could fail silently:
+
+- **Gate 1 — no wall-clock read outside a substitutable port.** The grep
+  for `time()` must now return hits inside `CTG\Userbase\Util` **only**.
+  `CTG\Userbase\Storage` is no longer an allowed site for it: all nine
+  storages take the clock, so a class that stamps `created_at` or
+  `updated_at` has one to read and no excuse for reaching past it — and
+  a `?? CTGSystemClock::init()` fallback is a wall-clock read a
+  conformance run can neither see nor replace, so it fails the gate as
+  surely as a bare `time()` does.
+- **Gate 4 — the indistinguishable branches are indistinguishable in
+  cost.** It now covers `register` as well as `login`, audited the same
+  way: count invocations of the bound hasher, never wall-clock timings.
+  `$hasher->calls('hash') === 1` on the fresh, pending-resend,
+  active-collision, and locked-collision branches alike.
+
+The rest are unchanged, in particular: grep for `random_bytes`,
+`random_int`, and `mt_rand` and expect hits only inside
 `CTG\Userbase\Util` and `CTG\Userbase\Storage`; grep for `===` on secret
 material and expect `hash_equals` instead; confirm
 `new Key(…, 'HS256')` at every decode call site; confirm every decode call
@@ -4159,13 +4616,20 @@ dependencies.
    6009 appended; 6000–6007 unchanged.
 2. `CTG\Userbase\Interfaces` — the fourteen contracts, then every double
    in `CTG\Userbase\Testing` plus `CTGFixedGrants`. Build the doubles
-   now; every case below is written against them.
+   now; every case below is written against them. Every storage binding
+   takes the clock, uniformly, the ones that never stamp a time included.
+   The two conditional writes — `OneTimeTokenStorage::markUsed` and
+   `UsedJTIStorage::markConsumed` — return a changed-row count in the
+   doubles as they do in a real binding, and `forceUnchanged()` makes a
+   double report `0` while its read still shows the record unspent.
 3. Validation rules — email normalization and rule, the password policy
    (length first, then all enabled composition requirements collected
    into one `PASSWORD_POLICY_VIOLATION`), TOTP code format, opaque token
    format, scope allowlist, role name rule, the group name rule (the
    same rule), the required strict-boolean role scope flag, permission
-   string rule, the two-sided status rule.
+   string rule, the two-sided status rule, and the **display-name length
+   rule** (`name`, when present, at most 255 code points, checked in
+   `register`, `updateProfile`, `adminCreateUser`, and `adminUpdateUser`).
 4. Hashing and encoding helpers — SHA-256 hex, `hash_equals`,
    `bin2hex`, recovery-code `normalize`; and `Util\CTGBase32Codec`,
    built here rather than at step 12 because step 6 is bound against it.
@@ -4186,9 +4650,17 @@ dependencies.
    `permissions` alone, `hasPermissionInAnyForm`, `hasPermissionOver`,
    `mayGrant` with its form parameter, `mayDelegateRole`, and
    `mayDelegateGroup`.
-9. `CTGTokenLifecycle`.
+9. `CTGTokenLifecycle`. `consumeOneTimeToken` and `claimJTI` take the
+   **changed-row count** as the arbiter, not the preceding read; the read
+   only decides which error to report.
 10. `CTGAuthOps` — attempt delay policy, then `startSession` /
-    `renewSession`, then the core flows in dependency order.
+    `renewSession` — both of which bind the issued access token's `jti`
+    to the refresh record through `bindAccessJTI` — then
+    `sessionOfActor`, which reads that binding back and which every
+    later "all sessions except mine" operation depends on, then the core
+    flows in dependency order. `register`'s collision and resend
+    branches hash and discard, so `hash` runs exactly once on every
+    branch.
 11. `CTGAdminOps` — `_requireAnyForm` and `_requireOver` first,
     because every target-ful operation below is written against them.
     Then registry CRUD with its cascades; then role CRUD with the
@@ -4204,7 +4676,12 @@ dependencies.
 12. `CTG\Userbase\Util` — `CTGSystemClock`, `CTGSystemRandom`,
     `CTGPasswordHasher`, `CTGSodiumSecretCipher`. `CTGBase32Codec` was
     already built at step 4.
-13. `schema/mysql.sql` and the nine `CTGMySQL*Storage` classes.
+13. `schema/mysql.sql` and the nine `CTGMySQL*Storage` classes. All nine
+    require `clock` alongside `db` and `random`, and no statement in the
+    namespace reads wall time. `refresh_tokens.access_jti` and
+    `idx_refresh_access_jti` carry `bindAccessJTI` / `findByAccessJTI`;
+    `one_time_tokens` and `used_jtis` carry the two conditional UPDATEs
+    whose affected-row count is the return value.
     `CTGMySQLGroupStorage` and the three new `UserStorage` /
     `GroupStorage` methods carry the whole of this amendment's SQL risk:
     `listByGroups`'s `EXISTS` predicate, the junction reconciliation
@@ -4216,7 +4693,8 @@ dependencies.
     1. `CTGUserbaseValidators` and `CTGUserbaseCookie` — no api-server
        state, buildable and assertable on their own.
     2. `CTGUserbaseHTTP` — `toHTTPError` first (pure, and what every
-       failure case asserts), then `verifier`, then
+       failure case asserts, and where `WIRE_TYPES` is applied), then
+       `verifier`, then
        `buildServerConfig`, then `success` / `noContent` / `failure`.
        `failure`'s two-shape dispatch is the piece to get right before
        any producer exists, because all 41 of them call it.
