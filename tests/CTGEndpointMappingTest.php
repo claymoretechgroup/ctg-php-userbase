@@ -66,10 +66,12 @@ $pipelines[] = CTGTest::init('A SESSION_NOT_OWNED — 404 "Resource not found", 
     ])
     ->assert('SESSION_NOT_OWNED maps to 404, not 403', fn(CTGTestState $state) => $state->getSubject()['not_owned']['status'], CTGTestPredicates::equals(404))
     ->assert('with the generic message', fn(CTGTestState $state) => ($state->getSubject()['not_owned']['envelope'] ?? [])['message'] ?? null, CTGTestPredicates::equals('Resource not found'))
-    ->assert('and the two are identical — a caller cannot probe for session ids belonging to other accounts', fn(CTGTestState $state) => $state->getSubject()['not_owned'] === $state->getSubject()['not_found'], CTGTestPredicates::isTrue())
+    ->assert('the envelope reports SESSION_NOT_FOUND — the wire type collapses', fn(CTGTestState $state) => ($state->getSubject()['not_owned']['envelope'] ?? [])['type'] ?? null, CTGTestPredicates::equals('SESSION_NOT_FOUND'))
+    ->assert('and the two are identical, the reported type included — a caller cannot probe for session ids belonging to other accounts', fn(CTGTestState $state) => $state->getSubject()['not_owned'] === $state->getSubject()['not_found'], CTGTestPredicates::isTrue())
+    ->assert('while the error itself keeps its precise type for internal consumers', fn(CTGTestState $state) => (new CTGUserbaseError('SESSION_NOT_OWNED'))->type, CTGTestPredicates::equals('SESSION_NOT_OWNED'))
     ;
 
-$pipelines[] = CTGTest::init('A GROUP_NOT_FOUND — 404 "Resource not found", byte-identical to a USER_NOT_FOUND response, and carrying no details in either expose_error_details setting')
+$pipelines[] = CTGTest::init('A GROUP_NOT_FOUND — 404 "Resource not found", carrying no details in either expose_error_details setting, and identical in status, message and details to a USER_NOT_FOUND response. The two keep their own wire types and are NOT byte-identical: nothing is being hidden between them.')
     ->stage('map both missing-record failures under both exposure settings', fn(CTGTestState $state) => [
         'group_hidden' => $emMap('GROUP_NOT_FOUND', false),
         'user_hidden'  => $emMap('USER_NOT_FOUND', false),
@@ -77,8 +79,34 @@ $pipelines[] = CTGTest::init('A GROUP_NOT_FOUND — 404 "Resource not found", by
         'user_shown'   => $emMap('USER_NOT_FOUND', true),
     ])
     ->assert('the group failure maps to 404', fn(CTGTestState $state) => $state->getSubject()['group_hidden']['status'], CTGTestPredicates::equals(404))
-    ->assert('identical to the user failure with details hidden', fn(CTGTestState $state) => $state->getSubject()['group_hidden'] === $state->getSubject()['user_hidden'], CTGTestPredicates::isTrue())
-    ->assert('and identical with details exposed', fn(CTGTestState $state) => $state->getSubject()['group_shown'] === $state->getSubject()['user_shown'], CTGTestPredicates::isTrue())
+    ->assert('so does the user failure', fn(CTGTestState $state) => $state->getSubject()['user_hidden']['status'], CTGTestPredicates::equals(404))
+    ->assert('both carry the generic message', fn(CTGTestState $state) => [
+            ($state->getSubject()['group_hidden']['envelope'] ?? [])['message'] ?? null,
+            ($state->getSubject()['user_hidden']['envelope'] ?? [])['message'] ?? null,
+        ], CTGTestPredicates::equals(['Resource not found', 'Resource not found']))
+    ->assert('identical in status, message and details with details hidden', fn(CTGTestState $state) => [
+            $state->getSubject()['group_hidden']['status'],
+            ($state->getSubject()['group_hidden']['envelope'] ?? [])['message'] ?? null,
+            ($state->getSubject()['group_hidden']['envelope'] ?? [])['details'] ?? null,
+        ] === [
+            $state->getSubject()['user_hidden']['status'],
+            ($state->getSubject()['user_hidden']['envelope'] ?? [])['message'] ?? null,
+            ($state->getSubject()['user_hidden']['envelope'] ?? [])['details'] ?? null,
+        ], CTGTestPredicates::isTrue())
+    ->assert('and identical the same way with details exposed', fn(CTGTestState $state) => [
+            $state->getSubject()['group_shown']['status'],
+            ($state->getSubject()['group_shown']['envelope'] ?? [])['message'] ?? null,
+            ($state->getSubject()['group_shown']['envelope'] ?? [])['details'] ?? null,
+        ] === [
+            $state->getSubject()['user_shown']['status'],
+            ($state->getSubject()['user_shown']['envelope'] ?? [])['message'] ?? null,
+            ($state->getSubject()['user_shown']['envelope'] ?? [])['details'] ?? null,
+        ], CTGTestPredicates::isTrue())
+    ->assert('each keeps its own wire type', fn(CTGTestState $state) => [
+            ($state->getSubject()['group_hidden']['envelope'] ?? [])['type'] ?? null,
+            ($state->getSubject()['user_hidden']['envelope'] ?? [])['type'] ?? null,
+        ], CTGTestPredicates::equals(['GROUP_NOT_FOUND', 'USER_NOT_FOUND']))
+    ->assert('so the two responses are NOT byte-identical — the collapse applies only where the status was chosen to hide something', fn(CTGTestState $state) => $state->getSubject()['group_hidden'] === $state->getSubject()['user_hidden'], CTGTestPredicates::isFalse())
     ->assert('neither carries details when hidden', fn(CTGTestState $state) => array_key_exists('details', $state->getSubject()['group_hidden']['envelope'] ?? []), CTGTestPredicates::isFalse())
     ->assert('nor when exposed — that identity is what makes a scoped 403 and a global 404 the only two outcomes', fn(CTGTestState $state) => array_key_exists('details', $state->getSubject()['group_shown']['envelope'] ?? []), CTGTestPredicates::isFalse())
     ;

@@ -92,20 +92,27 @@ $pipelines[] = CTGStagingTest::init('a payload map round-trips through the JSON 
     ->assert('and its values', fn(CTGTestState $state) => $state->getSubject()['record']['payload']['new_email'], CTGTestPredicates::equals('new@example.com'))
     ;
 
-$pipelines[] = CTGStagingTest::init('markUsed stamps used_at, and findByHash STILL returns the record afterwards — a spent token has to be distinguishable from one that was never minted')
-    ->stage('spend a token and look it up again', function (CTGTestState $state) use ($ottUser) {
+$pipelines[] = CTGStagingTest::init('markUsed is a CONDITIONAL write against the real table — 1 on the call that spends the token, 0 on a second call and on an unknown id, the first caller timestamp survives, and findByHash STILL returns the record afterwards')
+    ->stage('spend a token, spend it again, and look it up', function (CTGTestState $state) use ($ottUser) {
             $world = Staging::storages();
             $world['id'] = $world['one_time_tokens']->insert(Staging::oneTimeRecord($ottUser($world), 'password_reset', [
                 'token_hash' => hash('sha256', 'reset-me'),
             ]));
-            $world['one_time_tokens']->markUsed($world['id'], 1500);
+            $world['changedFirst'] = $world['one_time_tokens']->markUsed($world['id'], 1500);
             $world['record'] = $world['one_time_tokens']->findByHash('password_reset', hash('sha256', 'reset-me'));
+            $world['changedSecond'] = $world['one_time_tokens']->markUsed($world['id'], 1600);
+            $world['after'] = $world['one_time_tokens']->findByHash('password_reset', hash('sha256', 'reset-me'));
             $world['absent'] = Staging::threw(fn() => $world['one_time_tokens']->markUsed(str_repeat('0', 32), 1500));
+            $world['changedAbsent'] = $world['one_time_tokens']->markUsed(str_repeat('0', 32), 1500);
             return $world;
         })
     ->assert('the spent token is still found', fn(CTGTestState $state) => $state->getSubject()['record'], CTGTestPredicates::isNotNull())
+    ->assert('the first call reports one row changed', fn(CTGTestState $state) => $state->getSubject()['changedFirst'], CTGTestPredicates::equals(1))
     ->assert('carrying the instant it was spent', fn(CTGTestState $state) => $state->getSubject()['record']['used_at'], CTGTestPredicates::equals(1500))
+    ->assert('a second call changes nothing', fn(CTGTestState $state) => $state->getSubject()['changedSecond'], CTGTestPredicates::equals(0))
+    ->assert('and does not overwrite the timestamp of the caller that spent it', fn(CTGTestState $state) => $state->getSubject()['after']['used_at'], CTGTestPredicates::equals(1500))
     ->assert('and marking an absent id raises nothing', fn(CTGTestState $state) => $state->getSubject()['absent'], CTGTestPredicates::equals('NO_THROW'))
+    ->assert('and reports zero rows changed', fn(CTGTestState $state) => $state->getSubject()['changedAbsent'], CTGTestPredicates::equals(0))
     ;
 
 $pipelines[] = CTGStagingTest::init('invalidateAllForUser spends every unused token of that user AND that purpose, counts only what it changed, and leaves other purposes and other users alone')

@@ -77,29 +77,46 @@ $pipelines[] = CTGTest::init('POST /password/forgot for an unknown address — 2
 // /me/password — THE COOKIE IS UNTOUCHED
 // ═══════════════════════════════════════════════════════════════
 
-$pipelines[] = CTGTest::init('POST /me/password succeeding — the cookie is untouched, and the caller\'s session still refreshes afterwards')
-    ->stage('log in, change the password, then refresh with the original cookie', function (CTGTestState $state) use ($pwWorld, $pwChange) {
+$pipelines[] = CTGTest::init('POST /me/password carrying only the bearer token — succeeds, no Set-Cookie is emitted, the caller\'s next POST /auth/refresh returns 200, and every other session\'s refresh returns 401')
+    ->stage('log in three times, change the password from the first session, then refresh each', function (CTGTestState $state) use ($pwWorld, $pwChange) {
             $world  = $pwWorld();
-            $login  = Endpoints::serve([
-                'world'     => $world,
-                'producers' => [[CTGUserbaseAuthLogin::class, 'POST']],
-                'method'    => 'POST',
-                'body'      => ['email' => Fixture::EMAIL, 'password' => Fixture::PASSWORD],
+            $logins = [];
+            foreach ([1, 2, 3] as $index) {
+                $world['clock']->set(Fixture::NOW + $index);
+                $logins[] = Endpoints::serve([
+                    'world'     => $world,
+                    'producers' => [[CTGUserbaseAuthLogin::class, 'POST']],
+                    'method'    => 'POST',
+                    'headers'   => ['user-agent' => 'UA ' . $index],
+                    'body'      => ['email' => Fixture::EMAIL, 'password' => Fixture::PASSWORD],
+                ]);
+            }
+            $world['clock']->set(Fixture::NOW + 10);
+
+            // The caller presents the access token its OWN login returned
+            // — the only credential /me/password can ever receive, and
+            // the one Session Identity resolves the caller's session from.
+            $change = $pwChange($world, [
+                'token' => (Endpoints::result($logins[0]) ?? [])['access_token'] ?? '',
             ]);
-            $cookie = Endpoints::cookieValue(Endpoints::cookie($login) ?? '');
-            $change = $pwChange($world);
-            $after  = Endpoints::serve([
-                'world'     => $world,
-                'producers' => [[CTGUserbaseAuthRefresh::class, 'POST']],
-                'method'    => 'POST',
-                'cookie'    => $cookie,
-            ]);
-            return ['change' => $change, 'after' => $after];
+
+            $refreshes = [];
+            foreach ($logins as $login) {
+                $refreshes[] = Endpoints::serve([
+                    'world'     => $world,
+                    'producers' => [[CTGUserbaseAuthRefresh::class, 'POST']],
+                    'method'    => 'POST',
+                    'cookie'    => Endpoints::cookieValue(Endpoints::cookie($login) ?? ''),
+                ]);
+            }
+            return ['change' => $change, 'refreshes' => $refreshes];
         })
     ->assert('the change succeeded', fn(CTGTestState $state) => $state->getSubject()['change']['status'], CTGTestPredicates::equals(200))
     ->assert('with the password_changed status shape', fn(CTGTestState $state) => Endpoints::result($state->getSubject()['change']), CTGTestPredicates::equals(['status' => 'password_changed']))
     ->assert('no Set-Cookie directive went out — the cookie is untouched', fn(CTGTestState $state) => count($state->getSubject()['change']['cookies']), CTGTestPredicates::equals(0))
-    ->assert('and the caller\'s session still refreshes afterwards', fn(CTGTestState $state) => $state->getSubject()['after']['status'], CTGTestPredicates::equals(200))
+    ->assert('the caller\'s own refresh returns 200', fn(CTGTestState $state) => $state->getSubject()['refreshes'][0]['status'], CTGTestPredicates::equals(200))
+    ->assert('the second session\'s refresh returns 401', fn(CTGTestState $state) => $state->getSubject()['refreshes'][1]['status'], CTGTestPredicates::equals(401))
+    ->assert('and so does the third\'s', fn(CTGTestState $state) => $state->getSubject()['refreshes'][2]['status'], CTGTestPredicates::equals(401))
     ;
 
 

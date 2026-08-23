@@ -84,6 +84,15 @@ CREATE TABLE refresh_tokens (
     revoked_at     BIGINT UNSIGNED     NULL,
     replaced_by_id CHAR(32)            NULL,
     parent_id      CHAR(32)            NULL,
+    -- The session identity binding: the jti of the access token issued
+    -- alongside this record, written by bindAccessJTI at issue time and
+    -- read by findByAccessJTI. CHAR(32) because a jti is
+    -- bin2hex(random->bytes(16)), the same width used_jtis.jti carries.
+    -- NULLable, because the record exists for the instant between insert
+    -- and bind, and because a record minted before this column existed
+    -- carries none -- which Session Identity treats as "cannot identify
+    -- the caller" and therefore as sparing nothing.
+    access_jti     CHAR(32)            NULL,
     user_agent     VARCHAR(512)        NULL,
     ip             VARCHAR(45)         NULL,
     created_at     BIGINT UNSIGNED NOT NULL,
@@ -92,7 +101,13 @@ CREATE TABLE refresh_tokens (
     UNIQUE KEY uq_refresh_hash (token_hash),
     UNIQUE KEY uq_refresh_parent (parent_id),
     KEY idx_refresh_user (user_id, revoked_at, expires_at),
-    KEY idx_refresh_replaced (replaced_by_id)
+    KEY idx_refresh_replaced (replaced_by_id),
+    -- findByAccessJTI searches the whole table by exact string equality,
+    -- on every "all sessions except mine" call. A plain index, not
+    -- UNIQUE: a jti is unique by construction, but uniqueness here would
+    -- be a constraint the schema cannot usefully enforce over NULLs and
+    -- would turn a re-bind into a write failure rather than a no-op.
+    KEY idx_refresh_access_jti (access_jti)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE one_time_tokens (

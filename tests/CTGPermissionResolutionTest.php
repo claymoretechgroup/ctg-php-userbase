@@ -11,11 +11,10 @@ declare(strict_types=1);
 // no world, no ops, no token.
 //
 // NOTE: the doc's `effectiveRoles([], [0])` case asserts BOTH halves of
-//       "zero is an ordinary identifier". CTGMemoryGroupStorage assigns
-//       ids from a counter starting at 1, so a group with id 0 cannot be
-//       constructed through it at all; the second half is bound against
-//       a minimal test-local GroupStorage that holds one group at id 0.
-//       See DECISIONS "## Tests".
+//       "zero is an ordinary identifier". Since the 2026-08-23 amendment
+//       CTGMemoryGroupStorage honours a caller-supplied id, so a group
+//       at id 0 is an ordinary fixture and both halves run on the double.
+//       See DECISIONS "## Applying the rulings (2026-08-23)".
 //
 // All-fakes: CTGUserbaseFixture::permissionWorld.
 
@@ -24,7 +23,6 @@ require_once __DIR__ . '/CTGUserbaseFixture.php';
 use CTG\Test\CTGTest;
 use CTG\Test\CTGTestState;
 use CTG\Test\Predicates\CTGTestPredicates;
-use CTG\Userbase\Interfaces\GroupStorage;
 use CTG\Userbase\Tests\CTGUserbaseFixture as Fixture;
 
 $pipelines = [];
@@ -296,36 +294,15 @@ $pipelines[] = CTGTest::init('effectiveRoles([], [0]) — returns [] if no group
             return $world;
         })
     ->assert('id 0 naming no group contributes nothing', fn(CTGTestState $state) => $state->getSubject()['absent'], CTGTestPredicates::equals([]))
-    ->stage('half two: a group really does hold id 0', function (CTGTestState $state) {
-            // CTGMemoryGroupStorage assigns ids from a counter starting
-            // at 1, so a group at id 0 is unconstructible through it.
-            // This is the minimum GroupStorage that can hold one.
-            $groups = new class implements GroupStorage {
-                private array $_records = [
-                    0 => ['id' => 0, 'name' => 'zero', 'roles' => ['editor'], 'created_at' => 0, 'updated_at' => 0],
-                ];
-                public function findById(int $id): ?array { return $this->_records[$id] ?? null; }
-                public function findByName(string $name): ?array {
-                    foreach ($this->_records as $one) { if ($one['name'] === $name) { return $one; } }
-                    return null;
-                }
-                public function list(): array { return array_values($this->_records); }
-                public function listByIds(array $ids): array {
-                    return array_values(array_filter($this->_records, fn(array $one): bool => in_array($one['id'], $ids, true)));
-                }
-                public function insert(array $record): int { throw new \RuntimeException('read-only fixture'); }
-                public function update(int $id, array $fields): void { throw new \RuntimeException('read-only fixture'); }
-                public function delete(int $id): void { throw new \RuntimeException('read-only fixture'); }
-                public function removeRoleFromAll(string $roleName): int { throw new \RuntimeException('read-only fixture'); }
-            };
-            $subject = $state->getSubject();
-            $service = \CTG\Userbase\Services\CTGPermissionService::init([
-                'roles'       => $subject['roles'],
-                'groups'      => $groups,
-                'permissions' => $subject['permissions'],
-            ]);
-            $subject['present'] = $service->effectiveRoles([], [0]);
-            return $subject;
+    ->stage('half two: a group really does hold id 0', function (CTGTestState $state) use ($prWorld) {
+            // Since the 2026-08-23 amendment CTGMemoryGroupStorage
+            // honours a caller-supplied id, so a group at id 0 is an
+            // ordinary fixture and this half runs on the same double as
+            // the first — no local GroupStorage is needed.
+            $world = $prWorld(true);
+            $world['groups']->insert(['id' => 0, 'name' => 'zero', 'roles' => ['editor'], 'created_at' => 0, 'updated_at' => 0]);
+            $world['present'] = $world['service']->effectiveRoles([], [0]);
+            return $world;
         })
     ->assert('id 0 naming a group resolves that group roles', fn(CTGTestState $state) => $state->getSubject()['present'], CTGTestPredicates::equals(['editor']))
     ;

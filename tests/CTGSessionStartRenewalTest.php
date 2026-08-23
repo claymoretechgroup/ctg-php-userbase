@@ -157,4 +157,46 @@ $pipelines[] = CTGTest::init('startSession and renewSession both re-resolve perm
     ->assert('and so does the renewed one — renewal re-resolves too', fn(CTGTestState $state) => in_array('posts:write', $state->getSubject()['renewed'], true), CTGTestPredicates::isTrue())
     ;
 
+$pipelines[] = CTGTest::init('startSession binds the session identity — the refresh record it returns carries access_jti equal to the jti claim of the access token it returned, and findByAccessJTI(that jti) returns that record')
+    ->stage('start a session and read the binding back', function (CTGTestState $state) use ($ssWorld, $ssDevice) {
+            $world = $ssWorld();
+            $world['state']  = $world['auth']->startSession($world['user'], $ssDevice);
+            $world['claims'] = $world['jwt']->verify($world['state']['access_token'], 'full');
+            $world['record'] = $world['refresh_tokens']->findByHash(hash('sha256', $world['state']['refresh_token']));
+            $world['found']  = $world['refresh_tokens']->findByAccessJTI($world['claims']['jti']);
+            return $world;
+        })
+    ->assert('the refresh record carries the access token jti', fn(CTGTestState $state) => $state->getSubject()['record']['access_jti'] === $state->getSubject()['claims']['jti'], CTGTestPredicates::isTrue())
+    ->assert('findByAccessJTI returns a record', fn(CTGTestState $state) => $state->getSubject()['found'], CTGTestPredicates::isNotNull())
+    ->assert('and it is that record', fn(CTGTestState $state) => $state->getSubject()['found']['id'] === $state->getSubject()['record']['id'], CTGTestPredicates::isTrue())
+    ;
+
+$pipelines[] = CTGTest::init('renewSession binds the successor — after a rotation the successor record access_jti is the renewed access token jti, and findByAccessJTI on the PREVIOUS access token jti no longer names the live record')
+    ->stage('start a session, then rotate it through refresh', function (CTGTestState $state) use ($ssWorld, $ssDevice) {
+            $world = $ssWorld();
+            $world['state']  = $world['auth']->startSession($world['user'], $ssDevice);
+            $world['first']  = $world['jwt']->verify($world['state']['access_token'], 'full');
+            $world['renewed'] = $world['auth']->refresh(array_merge(
+                ['refresh_token' => $world['state']['refresh_token']],
+                $ssDevice
+            ));
+            $world['second'] = $world['jwt']->verify($world['renewed']['access_token'], 'full');
+            $world['live']   = $world['refresh_tokens']->findByHash(hash('sha256', $world['renewed']['refresh_token']));
+            return $world;
+        })
+    ->assert('the successor record carries the renewed jti', fn(CTGTestState $state) => $state->getSubject()['live']['access_jti'] === $state->getSubject()['second']['jti'], CTGTestPredicates::isTrue())
+    ->assert('findByAccessJTI on the renewed jti names the live record', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->findByAccessJTI($state->getSubject()['second']['jti'])['id'] === $state->getSubject()['live']['id'], CTGTestPredicates::isTrue())
+    ->assert('and the previous access token jti no longer names it', fn(CTGTestState $state) => ($state->getSubject()['refresh_tokens']->findByAccessJTI($state->getSubject()['first']['jti']) ?? ['id' => null])['id'] === $state->getSubject()['live']['id'], CTGTestPredicates::isFalse())
+    ;
+
+$pipelines[] = CTGTest::init('findByAccessJTI of a jti no token was issued with — returns null')
+    ->stage('ask for a jti nothing minted', function (CTGTestState $state) use ($ssWorld, $ssDevice) {
+            $world = $ssWorld();
+            $world['auth']->startSession($world['user'], $ssDevice);
+            $world['found'] = $world['refresh_tokens']->findByAccessJTI(str_repeat('f', 32));
+            return $world;
+        })
+    ->assert('nothing came back', fn(CTGTestState $state) => $state->getSubject()['found'], CTGTestPredicates::isNull())
+    ;
+
 return $pipelines;

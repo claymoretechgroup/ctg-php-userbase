@@ -290,4 +290,49 @@ $pipelines[] = CTGStagingTest::init('revokeAllForUser with no exception revokes 
     ->assert('and nothing is active afterwards', fn(CTGTestState $state) => $state->getSubject()['active'], CTGTestPredicates::equals([]))
     ;
 
+$pipelines[] = CTGStagingTest::init('bindAccessJTI writes the session identity binding on the real column and findByAccessJTI reads it back over the whole table — unbound records carry NULL, an unknown jti finds nothing, and a re-bind is a no-op rather than a write failure')
+    ->stage('insert two tokens, bind one, then re-bind it', function (CTGTestState $state) use ($rtUser) {
+            $world = Staging::storages();
+            $user  = $rtUser($world);
+            $world['first']  = $world['refresh_tokens']->insert(Staging::refreshRecord($user, ['token_hash' => hash('sha256', 'rt1')]));
+            $world['second'] = $world['refresh_tokens']->insert(Staging::refreshRecord($user, ['token_hash' => hash('sha256', 'rt2')]));
+            $world['jtiA']   = str_repeat('a', 32);
+            $world['jtiB']   = str_repeat('b', 32);
+            $world['refresh_tokens']->bindAccessJTI($world['first'], $world['jtiA']);
+            $world['bound']    = $world['refresh_tokens']->findByAccessJTI($world['jtiA']);
+            $world['unbound']  = $world['refresh_tokens']->findById($world['second']);
+            $world['unknown']  = $world['refresh_tokens']->findByAccessJTI(str_repeat('c', 32));
+            $world['rebind']   = Staging::threw(fn() => $world['refresh_tokens']->bindAccessJTI($world['first'], $world['jtiB']));
+            $world['rebound']  = $world['refresh_tokens']->findByAccessJTI($world['jtiB']);
+            $world['stale']    = $world['refresh_tokens']->findByAccessJTI($world['jtiA']);
+            $world['ghost']    = Staging::threw(fn() => $world['refresh_tokens']->bindAccessJTI(str_repeat('0', 32), str_repeat('d', 32)));
+            return $world;
+        })
+    ->assert('the bound record comes back', fn(CTGTestState $state) => $state->getSubject()['bound'], CTGTestPredicates::isNotNull())
+    ->assert('and it is the record that was bound', fn(CTGTestState $state) => $state->getSubject()['bound']['id'] === $state->getSubject()['first'], CTGTestPredicates::isTrue())
+    ->assert('carrying the jti on the column', fn(CTGTestState $state) => $state->getSubject()['bound']['access_jti'] === $state->getSubject()['jtiA'], CTGTestPredicates::isTrue())
+    ->assert('an unbound record carries NULL', fn(CTGTestState $state) => $state->getSubject()['unbound']['access_jti'], CTGTestPredicates::isNull())
+    ->assert('a jti nothing was bound to finds nothing', fn(CTGTestState $state) => $state->getSubject()['unknown'], CTGTestPredicates::isNull())
+    ->assert('a re-bind raises nothing', fn(CTGTestState $state) => $state->getSubject()['rebind'], CTGTestPredicates::equals('NO_THROW'))
+    ->assert('and moves the binding forward', fn(CTGTestState $state) => $state->getSubject()['rebound']['id'] === $state->getSubject()['first'], CTGTestPredicates::isTrue())
+    ->assert('leaving the old jti naming nothing', fn(CTGTestState $state) => $state->getSubject()['stale'], CTGTestPredicates::isNull())
+    ->assert('and binding an id nothing minted raises nothing', fn(CTGTestState $state) => $state->getSubject()['ghost'], CTGTestPredicates::equals('NO_THROW'))
+    ;
+
+$pipelines[] = CTGStagingTest::init('findByAccessJTI applies no revoked_at or expires_at predicate — a revoked record still answers which record a token named')
+    ->stage('bind a token, then revoke it', function (CTGTestState $state) use ($rtUser) {
+            $world = Staging::storages();
+            $user  = $rtUser($world);
+            $world['id']  = $world['refresh_tokens']->insert(Staging::refreshRecord($user, ['token_hash' => hash('sha256', 'rt1')]));
+            $world['jti'] = str_repeat('e', 32);
+            $world['refresh_tokens']->bindAccessJTI($world['id'], $world['jti']);
+            $world['refresh_tokens']->revoke($world['id'], 1600);
+            $world['found'] = $world['refresh_tokens']->findByAccessJTI($world['jti']);
+            return $world;
+        })
+    ->assert('the revoked record still comes back', fn(CTGTestState $state) => $state->getSubject()['found'], CTGTestPredicates::isNotNull())
+    ->assert('and it is the one that was bound', fn(CTGTestState $state) => $state->getSubject()['found']['id'] === $state->getSubject()['id'], CTGTestPredicates::isTrue())
+    ->assert('carrying its revocation', fn(CTGTestState $state) => $state->getSubject()['found']['revoked_at'], CTGTestPredicates::equals(1600))
+    ;
+
 return $pipelines;

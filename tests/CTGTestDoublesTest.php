@@ -20,9 +20,12 @@ use CTG\Userbase\Testing\CTGFixedClock;
 use CTG\Userbase\Testing\CTGFixedGrants;
 use CTG\Userbase\Testing\CTGIdentityCipher;
 use CTG\Userbase\Testing\CTGMemoryGroupStorage;
+use CTG\Userbase\Testing\CTGMemoryOneTimeTokenStorage;
 use CTG\Userbase\Testing\CTGMemoryPermissionStorage;
 use CTG\Userbase\Testing\CTGMemoryRecoveryCodeStorage;
+use CTG\Userbase\Testing\CTGMemoryRefreshTokenStorage;
 use CTG\Userbase\Testing\CTGMemoryRoleStorage;
+use CTG\Userbase\Testing\CTGMemoryUsedJTIStorage;
 use CTG\Userbase\Testing\CTGMemoryUserStorage;
 use CTG\Userbase\Testing\CTGParityHasher;
 use CTG\Userbase\Testing\CTGRecordingMailer;
@@ -203,9 +206,13 @@ $pipelines[] = CTGTest::init('in-memory group storage — insert assigns and ret
             $state->getSubject()['groups']->findById(1)['id'],
             $state->getSubject()['groups']->findByName('north')['id'],
         ], CTGTestPredicates::equals([1, 1]))
-    ->assert('a caller-supplied id is ignored — ids are storage-assigned', fn(CTGTestState $state) => $state->getSubject()['groups']->insert(['id' => 900, 'name' => 'east']), CTGTestPredicates::equals(3))
-    ->assert('list() is ordered by name ascending', fn(CTGTestState $state) => array_column($state->getSubject()['groups']->list(), 'name'), CTGTestPredicates::equals(['east', 'north', 'south']))
+    ->assert('a caller-supplied id is honoured, as the user double honours one', fn(CTGTestState $state) => $state->getSubject()['groups']->insert(['id' => 900, 'name' => 'east']), CTGTestPredicates::equals(900))
+    ->assert('and the record really carries it', fn(CTGTestState $state) => $state->getSubject()['groups']->findByName('east')['id'], CTGTestPredicates::equals(900))
+    ->assert('a group at id 0 is expressible — zero is an ordinary identifier, not a sentinel', fn(CTGTestState $state) => $state->getSubject()['groups']->insert(['id' => 0, 'name' => 'zero']), CTGTestPredicates::equals(0))
+    ->assert('and a later storage-assigned id does not collide with a supplied one', fn(CTGTestState $state) => $state->getSubject()['groups']->insert(['name' => 'west']) > 900, CTGTestPredicates::isTrue())
+    ->assert('list() is ordered by name ascending', fn(CTGTestState $state) => array_column($state->getSubject()['groups']->list(), 'name'), CTGTestPredicates::equals(['east', 'north', 'south', 'west', 'zero']))
     ->assert('listByIds returns the subset in name-ascending order', fn(CTGTestState $state) => array_column($state->getSubject()['groups']->listByIds([2, 1]), 'name'), CTGTestPredicates::equals(['north', 'south']))
+    ->assert('listByIds reaches a supplied id too', fn(CTGTestState $state) => array_column($state->getSubject()['groups']->listByIds([0, 900]), 'name'), CTGTestPredicates::equals(['east', 'zero']))
     ->assert('listByIds of [] is []', fn(CTGTestState $state) => $state->getSubject()['groups']->listByIds([]), CTGTestPredicates::equals([]))
     ;
 
@@ -406,6 +413,110 @@ $pipelines[] = CTGTest::init('fixed grants — claims() defaults every absent li
     ->assert('grants() defaults every absent list to []', fn(CTGTestState $state) => $state->getSubject()->grants(), CTGTestPredicates::equals([
             'permissions' => [], 'scoped_permissions' => [], 'group_ids' => [],
         ]))
+    ;
+
+// ── The two conditional writes ─────────────────────────────────
+// "The in-memory one-time-token and used-JTI storages model the
+//  conditional write ... and can be made to report 0 while the read
+//  still shows the record unspent."
+
+$pipelines[] = CTGTest::init('in-memory one-time-token storage — markUsed models the conditional write: 1 on the call that spends the record, 0 on every later call and on an unknown id, and forceUnchanged() reports 0 while findByHash still shows used_at null')
+    ->stage('spend a record, spend it again, then arrange the disagreement', function (CTGTestState $state) {
+            $storage = CTGMemoryOneTimeTokenStorage::init();
+            $id = $storage->insert([
+                'user_id' => 'u1', 'purpose' => 'password_reset',
+                'token_hash' => hash('sha256', 't'), 'expires_at' => 9999,
+            ]);
+            $out = [
+                'storage' => $storage,
+                'id'      => $id,
+                'first'   => $storage->markUsed($id, 1500),
+                'second'  => $storage->markUsed($id, 1600),
+                'unknown' => $storage->markUsed('ott-nothing', 1500),
+                'used_at' => $storage->findByHash('password_reset', hash('sha256', 't'))['used_at'],
+            ];
+
+            $fresh = CTGMemoryOneTimeTokenStorage::init();
+            $freshId = $fresh->insert([
+                'user_id' => 'u1', 'purpose' => 'password_reset',
+                'token_hash' => hash('sha256', 'u'), 'expires_at' => 9999,
+            ]);
+            $out['forced']      = $fresh->forceUnchanged()->markUsed($freshId, 1500);
+            $out['forcedRead']  = $fresh->findByHash('password_reset', hash('sha256', 'u'))['used_at'];
+            $out['chainable']   = $fresh->forceUnchanged(false);
+            $out['afterLifted'] = $fresh->markUsed($freshId, 1700);
+            return $out;
+        })
+    ->assert('the call that spent the record reports 1', fn(CTGTestState $state) => $state->getSubject()['first'], CTGTestPredicates::equals(1))
+    ->assert('a second call reports 0', fn(CTGTestState $state) => $state->getSubject()['second'], CTGTestPredicates::equals(0))
+    ->assert('an unknown id reports 0', fn(CTGTestState $state) => $state->getSubject()['unknown'], CTGTestPredicates::equals(0))
+    ->assert('and the timestamp the first call wrote survives', fn(CTGTestState $state) => $state->getSubject()['used_at'], CTGTestPredicates::equals(1500))
+    ->assert('forceUnchanged() makes the write report 0', fn(CTGTestState $state) => $state->getSubject()['forced'], CTGTestPredicates::equals(0))
+    ->assert('while the read still shows the record unspent', fn(CTGTestState $state) => $state->getSubject()['forcedRead'], CTGTestPredicates::isNull())
+    ->assert('forceUnchanged returns the double, so it chains beside throwOn', fn(CTGTestState $state) => $state->getSubject()['chainable'] instanceof CTGMemoryOneTimeTokenStorage, CTGTestPredicates::isTrue())
+    ->assert('and lifting it restores the real conditional write', fn(CTGTestState $state) => $state->getSubject()['afterLifted'], CTGTestPredicates::equals(1))
+    ;
+
+$pipelines[] = CTGTest::init('in-memory used-JTI storage — markConsumed models the conditional write: 1 on the call that claims the identifier, 0 on every later call and on an unknown jti, and forceUnchanged() reports 0 while find() still shows consumed_at null')
+    ->stage('claim a jti, claim it again, then arrange the disagreement', function (CTGTestState $state) {
+            $storage = CTGMemoryUsedJTIStorage::init();
+            $storage->insert([
+                'jti' => 'j1', 'purpose' => 'mfa_pending', 'user_id' => 'u1',
+                'failure_count' => 0, 'consumed_at' => null, 'expires_at' => 9999,
+            ]);
+            $out = [
+                'storage'     => $storage,
+                'first'       => $storage->markConsumed('j1', 1500),
+                'second'      => $storage->markConsumed('j1', 1600),
+                'unknown'     => $storage->markConsumed('j-nothing', 1500),
+                'consumed_at' => $storage->find('j1')['consumed_at'],
+            ];
+
+            $fresh = CTGMemoryUsedJTIStorage::init();
+            $fresh->insert([
+                'jti' => 'j2', 'purpose' => 'mfa_pending', 'user_id' => 'u1',
+                'failure_count' => 0, 'consumed_at' => null, 'expires_at' => 9999,
+            ]);
+            $out['forced']      = $fresh->forceUnchanged()->markConsumed('j2', 1500);
+            $out['forcedRead']  = $fresh->find('j2')['consumed_at'];
+            $out['chainable']   = $fresh->forceUnchanged(false);
+            $out['afterLifted'] = $fresh->markConsumed('j2', 1700);
+            return $out;
+        })
+    ->assert('the call that claimed the identifier reports 1', fn(CTGTestState $state) => $state->getSubject()['first'], CTGTestPredicates::equals(1))
+    ->assert('a second call reports 0', fn(CTGTestState $state) => $state->getSubject()['second'], CTGTestPredicates::equals(0))
+    ->assert('an unknown jti reports 0', fn(CTGTestState $state) => $state->getSubject()['unknown'], CTGTestPredicates::equals(0))
+    ->assert('and the timestamp the first call wrote survives', fn(CTGTestState $state) => $state->getSubject()['consumed_at'], CTGTestPredicates::equals(1500))
+    ->assert('forceUnchanged() makes the write report 0', fn(CTGTestState $state) => $state->getSubject()['forced'], CTGTestPredicates::equals(0))
+    ->assert('while the read still shows the identifier unclaimed', fn(CTGTestState $state) => $state->getSubject()['forcedRead'], CTGTestPredicates::isNull())
+    ->assert('forceUnchanged returns the double, so it chains beside throwOn', fn(CTGTestState $state) => $state->getSubject()['chainable'] instanceof CTGMemoryUsedJTIStorage, CTGTestPredicates::isTrue())
+    ->assert('and lifting it restores the real conditional write', fn(CTGTestState $state) => $state->getSubject()['afterLifted'], CTGTestPredicates::equals(1))
+    ;
+
+$pipelines[] = CTGTest::init('in-memory refresh-token storage — bindAccessJTI writes the session identity binding and findByAccessJTI reads it back, exactly and over the whole table')
+    ->stage('insert two records and bind one', function (CTGTestState $state) {
+            $storage = CTGMemoryRefreshTokenStorage::init();
+            $first  = $storage->insert(['user_id' => 'u1', 'token_hash' => hash('sha256', 'a'), 'expires_at' => 9999]);
+            $second = $storage->insert(['user_id' => 'u2', 'token_hash' => hash('sha256', 'b'), 'expires_at' => 9999]);
+            $storage->bindAccessJTI($first, str_repeat('a', 32));
+            return ['storage' => $storage, 'first' => $first, 'second' => $second];
+        })
+    ->assert('an unbound record carries a null access_jti', fn(CTGTestState $state) => $state->getSubject()['storage']->findById($state->getSubject()['second'])['access_jti'], CTGTestPredicates::isNull())
+    ->assert('the bound record carries the jti', fn(CTGTestState $state) => $state->getSubject()['storage']->findById($state->getSubject()['first'])['access_jti'], CTGTestPredicates::equals(str_repeat('a', 32)))
+    ->assert('findByAccessJTI returns it', fn(CTGTestState $state) => $state->getSubject()['storage']->findByAccessJTI(str_repeat('a', 32))['id'] === $state->getSubject()['first'], CTGTestPredicates::isTrue())
+    ->assert('a jti nothing was bound to returns null', fn(CTGTestState $state) => $state->getSubject()['storage']->findByAccessJTI(str_repeat('b', 32)), CTGTestPredicates::isNull())
+    ->assert('a re-bind moves the binding rather than failing', function (CTGTestState $state) {
+            $state->getSubject()['storage']->bindAccessJTI($state->getSubject()['first'], str_repeat('c', 32));
+            return $state->getSubject()['storage']->findByAccessJTI(str_repeat('c', 32))['id'] === $state->getSubject()['first'];
+        }, CTGTestPredicates::isTrue())
+    ->assert('and binding an id nothing minted raises nothing', function (CTGTestState $state) {
+            try {
+                $state->getSubject()['storage']->bindAccessJTI('rt-nothing', str_repeat('d', 32));
+                return true;
+            } catch (\Throwable) {
+                return false;
+            }
+        }, CTGTestPredicates::isTrue())
     ;
 
 return $pipelines;

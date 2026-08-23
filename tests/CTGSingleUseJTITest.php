@@ -11,6 +11,8 @@ declare(strict_types=1);
 // All-fakes: fixed clock at 1000, in-memory used-JTI storage,
 // mfa_max_failures 5.
 
+require_once __DIR__ . '/CTGUserbaseFixture.php';
+
 use CTG\Test\CTGTest;
 use CTG\Test\CTGTestState;
 use CTG\Test\Predicates\CTGTestPredicates;
@@ -21,6 +23,7 @@ use CTG\Userbase\Testing\CTGMemoryOneTimeTokenStorage;
 use CTG\Userbase\Testing\CTGMemoryRefreshTokenStorage;
 use CTG\Userbase\Testing\CTGMemoryUsedJTIStorage;
 use CTG\Userbase\Testing\CTGScriptedRandom;
+use CTG\Userbase\Tests\CTGUserbaseFixture as Fixture;
 
 $pipelines = [];
 
@@ -139,6 +142,79 @@ $pipelines[] = CTGTest::init('the fifth call — rejected, MFA_ATTEMPTS_EXCEEDED
     ->assert('a subsequent claimJTI is MFA_TOKEN_CONSUMED — a correct code does not rescue it', fn(CTGTestState $state) => $jtType(fn() => $state->getSubject()['built']['service']->claimJTI('j1', $jtPurpose, $jtUser, $jtExpiresAt)), CTGTestPredicates::equals('MFA_TOKEN_CONSUMED'))
     ->assert('another failure against the burnt jti still reports MFA_ATTEMPTS_EXCEEDED', fn(CTGTestState $state) => $jtType(fn() => $state->getSubject()['built']['service']->recordJTIFailure('j1', $jtPurpose, $jtUser, $jtExpiresAt)), CTGTestPredicates::equals('MFA_ATTEMPTS_EXCEEDED'))
     ->assert('a fresh jti is unaffected by the burnt one', fn(CTGTestState $state) => $state->getSubject()['built']['service']->recordJTIFailure('j2', $jtPurpose, $jtUser, $jtExpiresAt), CTGTestPredicates::equals(1))
+    ;
+
+// ── the conditional write ──────────────────────────────────────
+
+$pipelines[] = CTGTest::init('used_jtis.markConsumed("j1", at) on an unclaimed record — returns 1 and sets consumed_at; the SAME call again returns 0 and leaves consumed_at at the value the first call wrote')
+    ->stage('consume a jti twice through the port', function (CTGTestState $state) use ($jtBuild, $jtPurpose, $jtUser, $jtExpiresAt) {
+            $built = $jtBuild();
+            $built['storage']->insert([
+                'jti' => 'j1', 'purpose' => $jtPurpose, 'user_id' => $jtUser,
+                'failure_count' => 0, 'consumed_at' => null, 'expires_at' => $jtExpiresAt,
+            ]);
+            return [
+                'built'  => $built,
+                'first'  => $built['storage']->markConsumed('j1', 1500),
+                'after'  => $built['storage']->find('j1')['consumed_at'],
+                'second' => $built['storage']->markConsumed('j1', 1600),
+                'final'  => $built['storage']->find('j1')['consumed_at'],
+            ];
+        })
+    ->assert('the first call changed one row', fn(CTGTestState $state) => $state->getSubject()['first'], CTGTestPredicates::equals(1))
+    ->assert('and stamped consumed_at', fn(CTGTestState $state) => $state->getSubject()['after'], CTGTestPredicates::equals(1500))
+    ->assert('the second call changed nothing', fn(CTGTestState $state) => $state->getSubject()['second'], CTGTestPredicates::equals(0))
+    ->assert('and did not restamp the row', fn(CTGTestState $state) => $state->getSubject()['final'], CTGTestPredicates::equals(1500))
+    ;
+
+$pipelines[] = CTGTest::init('used_jtis.markConsumed(<unknown jti>, at) — returns 0 and throws nothing')
+    ->stage('consume a jti nothing inserted', function (CTGTestState $state) use ($jtBuild, $jtType) {
+            $built = $jtBuild();
+            return [
+                'built'   => $built,
+                'outcome' => $jtType(fn() => $built['storage']->markConsumed('j-nothing', 1500)),
+                'changed' => $built['storage']->markConsumed('j-nothing', 1500),
+            ];
+        })
+    ->assert('nothing was thrown', fn(CTGTestState $state) => $state->getSubject()['outcome'], CTGTestPredicates::equals('NO_THROW'))
+    ->assert('and no row changed', fn(CTGTestState $state) => $state->getSubject()['changed'], CTGTestPredicates::equals(0))
+    ;
+
+$pipelines[] = CTGTest::init('claimJTI("j1", ...) whose storage reports 0 from markConsumed while find() still shows consumed_at null — rejected, MFA_TOKEN_CONSUMED. The read says unclaimed, the write says otherwise, and the write decides.')
+    ->stage('arrange the read and the write to disagree', function (CTGTestState $state) use ($jtBuild, $jtPurpose, $jtUser, $jtExpiresAt, $jtType) {
+            $built = $jtBuild();
+            $built['storage']->forceUnchanged();
+            return [
+                'built'   => $built,
+                'outcome' => $jtType(fn() => $built['service']->claimJTI('j1', $jtPurpose, $jtUser, $jtExpiresAt)),
+            ];
+        })
+    ->assert('rejected as MFA_TOKEN_CONSUMED', fn(CTGTestState $state) => $state->getSubject()['outcome'], CTGTestPredicates::equals('MFA_TOKEN_CONSUMED'))
+    ->assert('and the read still reports the identifier unclaimed — the disagreement is real', fn(CTGTestState $state) => $state->getSubject()['built']['storage']->find('j1')['consumed_at'], CTGTestPredicates::isNull())
+    ;
+
+$pipelines[] = CTGTest::init('The same arrangement reached through verifyMFA with a valid challenge and a correct code — rejected, MFA_TOKEN_CONSUMED, NO session is started, no refresh token is written, and no access token is returned. One challenge yields one session and no more.')
+    ->stage('open a challenge, arrange the disagreement, then submit the correct code', function (CTGTestState $state) {
+            $world = Fixture::world(['users' => [Fixture::mfaUserRecord()]]);
+            $world['login'] = $world['auth']->login([
+                'email' => Fixture::EMAIL, 'password' => Fixture::PASSWORD,
+                'ip' => '1.1.1.1', 'user_agent' => 'UA',
+            ]);
+            $world['used_jtis']->forceUnchanged();
+            $world['result'] = Fixture::result(fn() => $world['auth']->verifyMFA([
+                'mfa_token' => $world['login']['mfa_token'], 'code' => Fixture::codeAt(),
+                'ip' => '1.1.1.1', 'user_agent' => 'UA',
+            ]));
+            $world['type'] = Fixture::type(fn() => $world['auth']->verifyMFA([
+                'mfa_token' => $world['login']['mfa_token'], 'code' => Fixture::codeAt(),
+                'ip' => '1.1.1.1', 'user_agent' => 'UA',
+            ]));
+            return $world;
+        })
+    ->assert('rejected as MFA_TOKEN_CONSUMED', fn(CTGTestState $state) => $state->getSubject()['type'], CTGTestPredicates::equals('MFA_TOKEN_CONSUMED'))
+    ->assert('nothing was returned to the caller', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::isNull())
+    ->assert('no refresh token was written', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->calls('insert'), CTGTestPredicates::equals(0))
+    ->assert('and no session is active for the user', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW), CTGTestPredicates::equals([]))
     ;
 
 return $pipelines;

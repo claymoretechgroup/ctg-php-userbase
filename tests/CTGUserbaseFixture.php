@@ -135,7 +135,8 @@ final class CTGUserbaseFixture {
                               'update', 'delete', 'removeRoleFromAll'],
         'permissions'     => ['findByName', 'findById', 'list', 'insert', 'rename',
                               'delete', 'renameInRoles', 'removeFromRoles'],
-        'refresh_tokens'  => ['insert', 'findByHash', 'findById', 'markUsed', 'revoke',
+        'refresh_tokens'  => ['insert', 'findByHash', 'findById', 'findByAccessJTI',
+                              'bindAccessJTI', 'markUsed', 'revoke',
                               'listActiveByUser', 'revokeChain', 'revokeAllForUser'],
         'one_time_tokens' => ['insert', 'findByHash', 'markUsed', 'invalidateAllForUser'],
         'recovery_codes'  => ['replaceAllForUser', 'findByHash', 'markUsed',
@@ -378,6 +379,46 @@ final class CTGUserbaseFixture {
             'sub'         => 'u1',
             'permissions' => self::USER_PERMISSIONS,
         ], $parts));
+    }
+
+    // :: ARRAY, ?STRING, ARRAY -> {state:ARRAY, actor:ARRAY, token:STRING, jti:STRING, record:ARRAY}
+    // One live session for a seeded user, started the way `login` starts
+    // one — through `startSession`, which is the only operation besides
+    // `renewSession` that binds the access token's `jti` to the refresh
+    // record. `actor` is the claim array that access token actually
+    // carries, verified through the world's own JWT service, so a case
+    // hands an operation exactly what an endpoint would hand it.
+    // NOTE: Session Identity is unreachable from a hand-built actor —
+    //       CTGFixedGrants' filler `jti` names no record — so every case
+    //       about "mine" versus "the rest" has to come through here.
+    public static function session(array $world, ?string $userId = null, array $device = []): array {
+        $user  = $world['users']->findById($userId ?? 'u1');
+        $state = $world['auth']->startSession($user, $device);
+        $claims = $world['jwt']->verify($state['access_token'], 'full');
+        return [
+            'state'  => $state,
+            'actor'  => $claims,
+            'token'  => $state['refresh_token'],
+            'jti'    => $claims['jti'],
+            'record' => $world['refresh_tokens']->findByHash(hash('sha256', $state['refresh_token'])),
+        ];
+    }
+
+    // :: ARRAY, INT, ?STRING -> [ARRAY]
+    // `$count` live sessions on one user, minted a second apart so
+    // `created_at` ascending is a real order and not a tie, each from its
+    // own device. Every element is what session() returns.
+    public static function sessions(array $world, int $count = 3, ?string $userId = null): array {
+        $out = [];
+        for ($index = 0; $index < $count; $index++) {
+            $world['clock']->set(self::NOW + $index);
+            $out[] = self::session($world, $userId, [
+                'ip'         => ($index + 1) . '.' . ($index + 1) . '.' . ($index + 1) . '.' . ($index + 1),
+                'user_agent' => 'UA ' . ($index + 1),
+            ]);
+        }
+        $world['clock']->set(self::NOW + 10);
+        return $out;
     }
 
     // :: [STRING] -> ARRAY

@@ -126,7 +126,7 @@ $pipelines[] = CTGTest::init('register over a pending account with a different p
     ->assert('the stored password_hash is unchanged', fn(CTGTestState $state) => $state->getSubject()['after']['password_hash'] === $state->getSubject()['before']['password_hash'], CTGTestPredicates::isTrue())
     ->assert('the name is unchanged', fn(CTGTestState $state) => $state->getSubject()['after']['name'], CTGTestPredicates::equals('Original'))
     ->assert('created_at is unchanged', fn(CTGTestState $state) => $state->getSubject()['after']['created_at'], CTGTestPredicates::equals(500))
-    ->assert('the supplied password was never hashed', fn(CTGTestState $state) => $state->getSubject()['hasher']->calls('hash'), CTGTestPredicates::equals(0))
+    ->assert('the supplied password was hashed and discarded — the parity rule, not a write', fn(CTGTestState $state) => $state->getSubject()['hasher']->calls('hash'), CTGTestPredicates::equals(1))
     ;
 
 $pipelines[] = CTGTest::init('all four branches — fresh, pending resend, active collision, locked collision — are indistinguishable from the return value alone')
@@ -179,6 +179,54 @@ $pipelines[] = CTGTest::init('register({email: "not-an-email", ...}) — EMAIL_I
         })
     ->assert('rejected as EMAIL_INVALID', fn(CTGTestState $state) => $state->getSubject()['type'], CTGTestPredicates::equals('EMAIL_INVALID'))
     ->assert('no user was inserted', fn(CTGTestState $state) => $state->getSubject()['users']->calls('insert'), CTGTestPredicates::equals(0))
+    ;
+
+$pipelines[] = CTGTest::init('register on each of the three non-fresh branches, counting the bound hasher invocations — hash was called EXACTLY ONCE on each, the same count the fresh branch produces. A branch that skipped the work would report zero.')
+    ->stage('register once into each of the four branches, counting hashes', function (CTGTestState $state) use ($rgInput) {
+            $fresh = Fixture::world();
+            $fresh['auth']->register($rgInput());
+
+            $pending = Fixture::world(['users' => [Fixture::userRecord(['status' => 'pending'])]]);
+            $pending['auth']->register($rgInput());
+
+            $active = Fixture::world(['users' => [Fixture::userRecord(['status' => 'active'])]]);
+            $active['auth']->register($rgInput());
+
+            $locked = Fixture::world(['users' => [Fixture::userRecord(['status' => 'locked'])]]);
+            $locked['auth']->register($rgInput());
+
+            return [
+                'fresh'   => $fresh['hasher']->calls('hash'),
+                'pending' => $pending['hasher']->calls('hash'),
+                'active'  => $active['hasher']->calls('hash'),
+                'locked'  => $locked['hasher']->calls('hash'),
+            ];
+        })
+    ->assert('the fresh branch hashed once', fn(CTGTestState $state) => $state->getSubject()['fresh'], CTGTestPredicates::equals(1))
+    ->assert('the pending resend branch hashed once', fn(CTGTestState $state) => $state->getSubject()['pending'], CTGTestPredicates::equals(1))
+    ->assert('the active collision branch hashed once', fn(CTGTestState $state) => $state->getSubject()['active'], CTGTestPredicates::equals(1))
+    ->assert('the locked collision branch hashed once', fn(CTGTestState $state) => $state->getSubject()['locked'], CTGTestPredicates::equals(1))
+    ->assert('and every branch reports the identical count', fn(CTGTestState $state) => array_values(array_unique(array_values($state->getSubject()))), CTGTestPredicates::equals([1]))
+    ;
+
+$pipelines[] = CTGTest::init('register({..., name: <256 characters>}) — rejected, INVALID_ARGUMENT naming name, and no user is created; the same input at exactly 255 characters is accepted')
+    ->stage('register at 256 and at 255 characters of name', function (CTGTestState $state) use ($rgInput) {
+            $over  = Fixture::world();
+            $error = Fixture::error(fn() => $over['auth']->register($rgInput(['name' => str_repeat('n', 256)])));
+
+            $atLimit = Fixture::world();
+            $atLimit['auth']->register($rgInput(['name' => str_repeat('n', 255)]));
+
+            return [
+                'error'    => $error,
+                'inserted' => $over['users']->calls('insert'),
+                'stored'   => $atLimit['users']->list(10, 0)[0]['name'] ?? null,
+            ];
+        })
+    ->assert('rejected as INVALID_ARGUMENT', fn(CTGTestState $state) => $state->getSubject()['error']?->type, CTGTestPredicates::equals('INVALID_ARGUMENT'))
+    ->assert('with a message naming the field', fn(CTGTestState $state) => str_contains((string) $state->getSubject()['error']?->msg, 'name'), CTGTestPredicates::isTrue())
+    ->assert('and no record was inserted', fn(CTGTestState $state) => $state->getSubject()['inserted'], CTGTestPredicates::equals(0))
+    ->assert('while exactly 255 characters is stored whole', fn(CTGTestState $state) => strlen((string) $state->getSubject()['stored']), CTGTestPredicates::equals(255))
     ;
 
 return $pipelines;

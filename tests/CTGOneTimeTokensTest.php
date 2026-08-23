@@ -64,6 +64,15 @@ $ottType = static function (callable $call): string {
     }
 };
 
+// The call's return value, or null when it threw a userbase error.
+$ottResult = static function (callable $call): mixed {
+    try {
+        return $call();
+    } catch (CTGUserbaseError) {
+        return null;
+    }
+};
+
 // ── issueOneTimeToken ──────────────────────────────────────────
 
 $pipelines[] = CTGTest::init('issueOneTimeToken("u1", "password_reset") — token is exact from scripted random, expires_at is now + 1800')
@@ -82,7 +91,7 @@ $pipelines[] = CTGTest::init('issueOneTimeToken("u1", "password_reset") — toke
 
 $pipelines[] = CTGTest::init('issueOneTimeToken("u1", "mfa_pending") — rejected, INVALID_ARGUMENT; mfa_pending is a JTI purpose, not a one-time token purpose')
     ->assert('rejected as INVALID_ARGUMENT', fn(CTGTestState $state) => $ottType(fn() => $ottBuild()['service']->issueOneTimeToken('u1', 'mfa_pending')), CTGTestPredicates::equals('INVALID_ARGUMENT'))
-    ->assert('nothing was stored', function (CTGTestState $state) use ($ottBuild, $ottType) {
+    ->assert('nothing was stored', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
             $built = $ottBuild();
             $ottType(fn() => $built['service']->issueOneTimeToken('u1', 'mfa_pending'));
             return $built['storage']->calls('insert');
@@ -171,7 +180,7 @@ $pipelines[] = CTGTest::init('consumeOneTimeToken(t, "email_verify") with the cl
             return ['built' => $built, 'issued' => $issued];
         })
     ->assert('rejected as VERIFICATION_TOKEN_EXPIRED', fn(CTGTestState $state) => $ottType(fn() => $state->getSubject()['built']['service']->consumeOneTimeToken($state->getSubject()['issued']['token'], 'email_verify')), CTGTestPredicates::equals('VERIFICATION_TOKEN_EXPIRED'))
-    ->assert('a spent verification token is VERIFICATION_TOKEN_INVALID, not RESET_TOKEN_USED', function (CTGTestState $state) use ($ottBuild, $ottType) {
+    ->assert('a spent verification token is VERIFICATION_TOKEN_INVALID, not RESET_TOKEN_USED', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
             $built = $ottBuild();
             $issued = $built['service']->issueOneTimeToken('u1', 'email_verify');
             $built['service']->consumeOneTimeToken($issued['token'], 'email_verify');
@@ -220,7 +229,7 @@ $pipelines[] = CTGTest::init('resolveOneTimeToken rejects on exactly the same gr
             $ottType(fn() => $ottBuild()['service']->resolveOneTimeToken('deadbeef', 'password_reset')),
             $ottType(fn() => $ottBuild()['service']->consumeOneTimeToken('deadbeef', 'password_reset')),
         ], CTGTestPredicates::equals(['RESET_TOKEN_UNKNOWN', 'RESET_TOKEN_UNKNOWN']))
-    ->assert('used: both are RESET_TOKEN_USED', function (CTGTestState $state) use ($ottBuild, $ottType) {
+    ->assert('used: both are RESET_TOKEN_USED', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
             $built = $ottBuild();
             $issued = $built['service']->issueOneTimeToken('u1', 'password_reset');
             $built['service']->consumeOneTimeToken($issued['token'], 'password_reset');
@@ -229,7 +238,7 @@ $pipelines[] = CTGTest::init('resolveOneTimeToken rejects on exactly the same gr
                 $ottType(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'password_reset')),
             ];
         }, CTGTestPredicates::equals(['RESET_TOKEN_USED', 'RESET_TOKEN_USED']))
-    ->assert('expired: both are RESET_TOKEN_EXPIRED', function (CTGTestState $state) use ($ottBuild, $ottType) {
+    ->assert('expired: both are RESET_TOKEN_EXPIRED', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
             $built = $ottBuild();
             $issued = $built['service']->issueOneTimeToken('u1', 'password_reset');
             $built['clock']->set(2801);
@@ -238,7 +247,7 @@ $pipelines[] = CTGTest::init('resolveOneTimeToken rejects on exactly the same gr
                 $ottType(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'password_reset')),
             ];
         }, CTGTestPredicates::equals(['RESET_TOKEN_EXPIRED', 'RESET_TOKEN_EXPIRED']))
-    ->assert('wrong purpose: both are VERIFICATION_TOKEN_INVALID', function (CTGTestState $state) use ($ottBuild, $ottType) {
+    ->assert('wrong purpose: both are VERIFICATION_TOKEN_INVALID', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
             $built = $ottBuild();
             $issued = $built['service']->issueOneTimeToken('u1', 'password_reset');
             return [
@@ -246,7 +255,7 @@ $pipelines[] = CTGTest::init('resolveOneTimeToken rejects on exactly the same gr
                 $ottType(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'email_verify')),
             ];
         }, CTGTestPredicates::equals(['VERIFICATION_TOKEN_INVALID', 'VERIFICATION_TOKEN_INVALID']))
-    ->assert('an unrecognized purpose is INVALID_ARGUMENT for both', function (CTGTestState $state) use ($ottBuild, $ottType) {
+    ->assert('an unrecognized purpose is INVALID_ARGUMENT for both', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
             $built = $ottBuild();
             $issued = $built['service']->issueOneTimeToken('u1', 'password_reset');
             return [
@@ -254,6 +263,74 @@ $pipelines[] = CTGTest::init('resolveOneTimeToken rejects on exactly the same gr
                 $ottType(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'mfa_pending')),
             ];
         }, CTGTestPredicates::equals(['INVALID_ARGUMENT', 'INVALID_ARGUMENT']))
+    ;
+
+// ── the conditional write ──────────────────────────────────────
+
+$pipelines[] = CTGTest::init('one_time_tokens.markUsed(id, at) on a live record — returns 1 and sets used_at; the SAME call again returns 0 and leaves used_at at the value the first call wrote')
+    ->stage('spend a token twice through the port', function (CTGTestState $state) use ($ottBuild) {
+            $built  = $ottBuild();
+            $issued = $built['service']->issueOneTimeToken('u1', 'password_reset');
+            $id     = $issued['record']['id'];
+            return [
+                'built'  => $built,
+                'issued' => $issued,
+                'first'  => $built['storage']->markUsed($id, 1500),
+                'after'  => $built['storage']->findByHash('password_reset', hash('sha256', $issued['token']))['used_at'],
+                'second' => $built['storage']->markUsed($id, 1600),
+                'final'  => $built['storage']->findByHash('password_reset', hash('sha256', $issued['token']))['used_at'],
+            ];
+        })
+    ->assert('the first call changed one row', fn(CTGTestState $state) => $state->getSubject()['first'], CTGTestPredicates::equals(1))
+    ->assert('and stamped used_at', fn(CTGTestState $state) => $state->getSubject()['after'], CTGTestPredicates::equals(1500))
+    ->assert('the second call changed nothing', fn(CTGTestState $state) => $state->getSubject()['second'], CTGTestPredicates::equals(0))
+    ->assert('and did not overwrite the timestamp of the caller that actually spent it', fn(CTGTestState $state) => $state->getSubject()['final'], CTGTestPredicates::equals(1500))
+    ;
+
+$pipelines[] = CTGTest::init('one_time_tokens.markUsed(<unknown id>, at) — returns 0 and throws nothing')
+    ->stage('mark an id nothing minted', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
+            $built = $ottBuild();
+            return [
+                'built'   => $built,
+                'outcome' => $ottType(fn() => $built['storage']->markUsed('ott-nothing', 1500)),
+                'changed' => $built['storage']->markUsed('ott-nothing', 1500),
+            ];
+        })
+    ->assert('nothing was thrown', fn(CTGTestState $state) => $state->getSubject()['outcome'], CTGTestPredicates::equals('NO_THROW'))
+    ->assert('and no row changed', fn(CTGTestState $state) => $state->getSubject()['changed'], CTGTestPredicates::equals(0))
+    ;
+
+$pipelines[] = CTGTest::init('consumeOneTimeToken(t, "password_reset") whose storage reports 0 from markUsed while findByHash still shows used_at null — rejected, RESET_TOKEN_USED, and the record is NOT returned. This is the race, modelled: the read says live, the write says spent, the write decides.')
+    ->stage('arrange the read and the write to disagree', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
+            $built  = $ottBuild();
+            $issued = $built['service']->issueOneTimeToken('u1', 'password_reset');
+            $built['storage']->forceUnchanged();
+            return [
+                'built'    => $built,
+                'issued'   => $issued,
+                'outcome'  => $ottType(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'password_reset')),
+                'returned' => $ottResult(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'password_reset')),
+            ];
+        })
+    ->assert('rejected as RESET_TOKEN_USED', fn(CTGTestState $state) => $state->getSubject()['outcome'], CTGTestPredicates::equals('RESET_TOKEN_USED'))
+    ->assert('nothing was handed back to the caller', fn(CTGTestState $state) => $state->getSubject()['returned'], CTGTestPredicates::isNull())
+    ->assert('and the read still reports the record unspent — the disagreement is real', fn(CTGTestState $state) => $state->getSubject()['built']['storage']->findByHash('password_reset', hash('sha256', $state->getSubject()['issued']['token']))['used_at'], CTGTestPredicates::isNull())
+    ;
+
+$pipelines[] = CTGTest::init('The same arrangement under purpose "email_verify" — rejected, VERIFICATION_TOKEN_INVALID. The already-used error stays purpose-dependent.')
+    ->stage('arrange the same disagreement on a verification token', function (CTGTestState $state) use ($ottBuild, $ottType, $ottResult) {
+            $built  = $ottBuild();
+            $issued = $built['service']->issueOneTimeToken('u1', 'email_verify');
+            $built['storage']->forceUnchanged();
+            return [
+                'built'    => $built,
+                'issued'   => $issued,
+                'outcome'  => $ottType(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'email_verify')),
+                'returned' => $ottResult(fn() => $built['service']->consumeOneTimeToken($issued['token'], 'email_verify')),
+            ];
+        })
+    ->assert('rejected as VERIFICATION_TOKEN_INVALID', fn(CTGTestState $state) => $state->getSubject()['outcome'], CTGTestPredicates::equals('VERIFICATION_TOKEN_INVALID'))
+    ->assert('and nothing was handed back', fn(CTGTestState $state) => $state->getSubject()['returned'], CTGTestPredicates::isNull())
     ;
 
 return $pipelines;

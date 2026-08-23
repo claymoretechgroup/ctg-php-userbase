@@ -3,11 +3,17 @@ declare(strict_types=1);
 
 // Conformance: Password Change.
 //
-// Design doc "Conformance Test Cases" -> "Password Change". Five cases:
-// the change itself, the two session-revocation shapes, and the two
-// rejections. The `current_refresh_token` exception is the whole point
-// of the middle two — a user changing their password keeps the session
-// they are sitting in, and loses every other one.
+// Design doc "Conformance Test Cases" -> "Password Change". The change
+// itself, the session-revocation shapes, and the two rejections.
+//
+// Since the 2026-08-23 amendment the caller's own session is identified
+// from the ACCESS TOKEN — `sessionOfActor`, reading the `jti` binding
+// that `startSession` and `renewSession` write onto the refresh record.
+// `changePassword` takes no `current_refresh_token` and no conforming
+// client could fill one, so every case about "mine survives" is written
+// through Fixture::session(), and every case whose actor is a hand-built
+// CTGFixedGrants claim set is a case where the caller CANNOT be
+// identified and therefore nothing is spared.
 //
 // All-fakes: the shared world in CTGUserbaseFixture.
 
@@ -50,36 +56,85 @@ $pipelines[] = CTGTest::init('Correct current password, valid new password — t
     ->assert('carrying exactly the Mail Events payload keys', fn(CTGTestState $state) => array_keys(Fixture::events($state->getSubject()['mailer'], Mailer::PASSWORD_CHANGED)[0]['data']), CTGTestPredicates::equals(['changed_at']))
     ;
 
-$pipelines[] = CTGTest::init('With current_refresh_token supplied — every other session is revoked and that one survives')
-    ->stage('change the password from inside one of the three sessions', function (CTGTestState $state) use ($pcWorld) {
-            $world = $pcWorld();
+$pipelines[] = CTGTest::init('The caller\'s session is identified from the access token alone — three sessions, changePassword carrying only the first login\'s access token: that chain still renews, the other two are rejected, and the count revoked is 2')
+    ->stage('log in three times, then change the password from inside the first session', function (CTGTestState $state) {
+            $world = Fixture::world(['users' => [Fixture::userRecord()]]);
+            $world['sessions'] = Fixture::sessions($world, 3);
             $world['auth']->changePassword([
-                'actor'                 => Fixture::actor(),
-                'current_password'      => Fixture::PASSWORD,
-                'new_password'          => Fixture::NEW_PASSWORD,
-                'current_refresh_token' => $world['sessions'][1]['token'],
+                'actor'            => $world['sessions'][0]['actor'],
+                'current_password' => Fixture::PASSWORD,
+                'new_password'     => Fixture::NEW_PASSWORD,
             ]);
             return $world;
         })
-    ->assert('exactly one session is left active', fn(CTGTestState $state) => count($state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW)), CTGTestPredicates::equals(1))
-    ->assert('and it is the one the caller was sitting in', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW)[0]['id'] === $state->getSubject()['sessions'][1]['record']['id'], CTGTestPredicates::isTrue())
-    ->assert('the other two are revoked', fn(CTGTestState $state) => array_values(array_filter(
-            [0, 2],
-            fn(int $index): bool => $state->getSubject()['refresh_tokens']->findById($state->getSubject()['sessions'][$index]['record']['id'])['revoked_at'] === null
-        )), CTGTestPredicates::equals([]))
+    ->assert('exactly one session is left active', fn(CTGTestState $state) => count($state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10)), CTGTestPredicates::equals(1))
+    ->assert('and it is the one the access token named', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10)[0]['access_jti'] === $state->getSubject()['sessions'][0]['jti'], CTGTestPredicates::isTrue())
+    ->assert('the first login\'s refresh token still renews', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][0]['token'], 'ip' => '1.1.1.1', 'user_agent' => 'UA 1',
+        ])), CTGTestPredicates::equals('NO_THROW'))
+    ->assert('the second login\'s refresh token does not', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][1]['token'], 'ip' => '2.2.2.2', 'user_agent' => 'UA 2',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
+    ->assert('and neither does the third', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][2]['token'], 'ip' => '3.3.3.3', 'user_agent' => 'UA 3',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
     ;
 
-$pipelines[] = CTGTest::init('Without current_refresh_token — every session is revoked')
-    ->stage('change the password with no current token', function (CTGTestState $state) use ($pcWorld) {
-            $world = $pcWorld();
-            $world['auth']->changePassword([
+$pipelines[] = CTGTest::init('changePassword with an actor whose jti names no refresh record — succeeds, and EVERY session is revoked including the caller\'s own. Failing to identify the caller spares nothing.')
+    ->stage('change the password with a hand-built actor', function (CTGTestState $state) {
+            $world = Fixture::world(['users' => [Fixture::userRecord()]]);
+            $world['sessions'] = Fixture::sessions($world, 3);
+            $world['result'] = $world['auth']->changePassword([
                 'actor'            => Fixture::actor(),
                 'current_password' => Fixture::PASSWORD,
                 'new_password'     => Fixture::NEW_PASSWORD,
             ]);
             return $world;
         })
-    ->assert('nothing is left active', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW), CTGTestPredicates::equals([]))
+    ->assert('the call succeeded', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::equals(['status' => 'password_changed']))
+    ->assert('and nothing is left active', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10), CTGTestPredicates::equals([]))
+    ;
+
+$pipelines[] = CTGTest::init('changePassword with an actor whose jti names a refresh record belonging to a DIFFERENT user — every session of actor.sub is revoked and the other user\'s record is untouched. A token never spares a session it does not own.')
+    ->stage('change u1\'s password carrying a jti bound to u2\'s session', function (CTGTestState $state) {
+            $world = Fixture::world(['users' => [
+                Fixture::userRecord(['id' => 'u1', 'email' => 'alice@example.com']),
+                Fixture::userRecord(['id' => 'u2', 'email' => 'bob@example.com']),
+            ]]);
+            $world['mine']    = Fixture::sessions($world, 2, 'u1');
+            $world['strange'] = Fixture::session($world, 'u2', ['ip' => '9.9.9.9', 'user_agent' => 'Bob UA']);
+            $world['auth']->changePassword([
+                'actor'            => Fixture::actor(['sub' => 'u1', 'jti' => $world['strange']['jti']]),
+                'current_password' => Fixture::PASSWORD,
+                'new_password'     => Fixture::NEW_PASSWORD,
+            ]);
+            return $world;
+        })
+    ->assert('every one of u1\'s sessions is revoked', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10), CTGTestPredicates::equals([]))
+    ->assert('and u2\'s record is untouched', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->findById($state->getSubject()['strange']['record']['id'])['revoked_at'], CTGTestPredicates::isNull())
+    ;
+
+$pipelines[] = CTGTest::init('renewSession rebinds — log in, refresh once, then changePassword with the access token the REFRESH returned: the chain survives and the other sessions do not. The binding follows the chain forward.')
+    ->stage('log in three times, rotate the first chain, then change the password from the renewed token', function (CTGTestState $state) {
+            $world = Fixture::world(['users' => [Fixture::userRecord()]]);
+            $world['sessions'] = Fixture::sessions($world, 3);
+            $world['renewed']  = $world['auth']->refresh([
+                'refresh_token' => $world['sessions'][0]['token'], 'ip' => '1.1.1.1', 'user_agent' => 'UA 1',
+            ]);
+            $world['auth']->changePassword([
+                'actor'            => $world['jwt']->verify($world['renewed']['access_token'], 'full'),
+                'current_password' => Fixture::PASSWORD,
+                'new_password'     => Fixture::NEW_PASSWORD,
+            ]);
+            return $world;
+        })
+    ->assert('exactly one session is left active', fn(CTGTestState $state) => count($state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10)), CTGTestPredicates::equals(1))
+    ->assert('and the renewed refresh token still renews', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['renewed']['refresh_token'], 'ip' => '1.1.1.1', 'user_agent' => 'UA 1',
+        ])), CTGTestPredicates::equals('NO_THROW'))
+    ->assert('while the second login\'s does not', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][1]['token'], 'ip' => '2.2.2.2', 'user_agent' => 'UA 2',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
     ;
 
 $pipelines[] = CTGTest::init('Wrong current password — rejected, INVALID_CREDENTIALS, and no session is revoked')

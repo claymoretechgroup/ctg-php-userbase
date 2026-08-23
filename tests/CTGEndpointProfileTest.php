@@ -20,6 +20,7 @@ use CTG\Test\CTGTest;
 use CTG\Test\CTGTestState;
 use CTG\Test\Predicates\CTGTestPredicates;
 use CTG\Userbase\Endpoints\CTGUserbaseAuthLogin;
+use CTG\Userbase\Endpoints\CTGUserbaseAuthLogout;
 use CTG\Userbase\Endpoints\CTGUserbaseMe;
 use CTG\Userbase\Endpoints\CTGUserbaseMeEmail;
 use CTG\Userbase\Endpoints\CTGUserbaseMeEmailConfirm;
@@ -185,8 +186,96 @@ $pipelines[] = CTGTest::init('An authenticated endpoint given a user_id in the r
 
 
 // ═══════════════════════════════════════════════════════════════
-// /me/email/revert CLEARS THE COOKIE
+// /me/email/confirm AND /me/email/revert CLEAR THE COOKIE
 // ═══════════════════════════════════════════════════════════════
+
+// :: ARRAY -> ARRAY
+// Log in, stage an email change, and hand back the world plus the
+// EMAIL_CHANGE_VERIFY token — the state both clearing cases start from.
+$prStaged = static function (array $world): array {
+    Endpoints::serve([
+        'world'     => $world,
+        'producers' => [[CTGUserbaseAuthLogin::class, 'POST']],
+        'method'    => 'POST',
+        'body'      => ['email' => Fixture::EMAIL, 'password' => Fixture::PASSWORD],
+    ]);
+    Endpoints::serve([
+        'world'     => $world,
+        'producers' => [[CTGUserbaseMeEmail::class, 'POST']],
+        'method'    => 'POST',
+        'token'     => Fixture::userToken($world),
+        'body'      => ['new_email' => 'moved@example.com', 'password' => Fixture::PASSWORD],
+    ]);
+    return [
+        'world' => $world,
+        'token' => Fixture::events($world['mailer'], 'EMAIL_CHANGE_VERIFY')[0]['data']['token'],
+    ];
+};
+
+$pipelines[] = CTGTest::init('POST /me/email/confirm succeeding — the response carries a clearing cookie directive whose name, path and attributes match the setting directive exactly, and every one of the account sessions is revoked. The request carries NO cookie, which is what a browser actually sends here.')
+    ->stage('log in, stage an address change, then confirm it with no cookie on the request', function (CTGTestState $state) use ($prWorld, $prStaged) {
+            $staged = $prStaged($prWorld());
+            $response = Endpoints::serve([
+                'world'     => $staged['world'],
+                'producers' => [[CTGUserbaseMeEmailConfirm::class, 'POST']],
+                'method'    => 'POST',
+                'body'      => ['token' => $staged['token']],
+            ]);
+            return ['world' => $staged['world'], 'response' => $response];
+        })
+    ->assert('the status is 200', fn(CTGTestState $state) => $state->getSubject()['response']['status'], CTGTestPredicates::equals(200))
+    ->assert('the request carried no cookie and a clearing directive went out anyway', fn(CTGTestState $state) => Endpoints::cookieValue(Endpoints::cookie($state->getSubject()['response']) ?? ''), CTGTestPredicates::equals(''))
+    ->assert('with Max-Age=0', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'Max-Age'), CTGTestPredicates::equals('0'))
+    ->assert('the same path as the setting directive', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'Path'), CTGTestPredicates::equals('/auth/refresh'))
+    ->assert('carrying HttpOnly', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'HttpOnly'), CTGTestPredicates::isTrue())
+    ->assert('carrying Secure', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'Secure'), CTGTestPredicates::isTrue())
+    ->assert('carrying SameSite=Strict', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'SameSite'), CTGTestPredicates::equals('Strict'))
+    ->assert('and every one of the account sessions is revoked', fn(CTGTestState $state) => $state->getSubject()['world']['refresh_tokens']->listActiveByUser('u1', Fixture::NOW), CTGTestPredicates::equals([]))
+    ;
+
+$pipelines[] = CTGTest::init('POST /me/email/confirm, POST /me/email/revert and POST /auth/logout emit BYTE-IDENTICAL clearing directives — the rule is "every session revoked, so clear the cookie", not a per-endpoint special case')
+    ->stage('collect the three directives', function (CTGTestState $state) use ($prWorld, $prStaged) {
+            $staged  = $prStaged($prWorld());
+            $confirm = Endpoints::serve([
+                'world'     => $staged['world'],
+                'producers' => [[CTGUserbaseMeEmailConfirm::class, 'POST']],
+                'method'    => 'POST',
+                'body'      => ['token' => $staged['token']],
+            ]);
+            $revertToken = Fixture::events($staged['world']['mailer'], 'EMAIL_CHANGE_NOTICE')[0]['data']['revert_token'] ?? null;
+            $revert = Endpoints::serve([
+                'world'     => $staged['world'],
+                'producers' => [[CTGUserbaseMeEmailRevert::class, 'POST']],
+                'method'    => 'POST',
+                'body'      => ['token' => $revertToken],
+            ]);
+
+            $logoutWorld = $prWorld();
+            $login = Endpoints::serve([
+                'world'     => $logoutWorld,
+                'producers' => [[CTGUserbaseAuthLogin::class, 'POST']],
+                'method'    => 'POST',
+                'body'      => ['email' => Fixture::EMAIL, 'password' => Fixture::PASSWORD],
+            ]);
+            $logout = Endpoints::serve([
+                'world'     => $logoutWorld,
+                'producers' => [[CTGUserbaseAuthLogout::class, 'POST']],
+                'method'    => 'POST',
+                'cookie'    => Endpoints::cookieValue(Endpoints::cookie($login) ?? ''),
+            ]);
+
+            return [
+                'confirm' => Endpoints::cookie($confirm),
+                'revert'  => Endpoints::cookie($revert),
+                'logout'  => Endpoints::cookie($logout),
+            ];
+        })
+    ->assert('all three emitted exactly one Set-Cookie', fn(CTGTestState $state) => array_values(array_filter(array_values($state->getSubject()), static fn(?string $one): bool => $one === null)), CTGTestPredicates::equals([]))
+    ->assert('/me/email/confirm is byte-identical to /auth/logout', fn(CTGTestState $state) => $state->getSubject()['confirm'] === $state->getSubject()['logout'], CTGTestPredicates::isTrue())
+    ->assert('/me/email/revert is byte-identical to /auth/logout', fn(CTGTestState $state) => $state->getSubject()['revert'] === $state->getSubject()['logout'], CTGTestPredicates::isTrue())
+    ->assert('and the directive really is a clearing one', fn(CTGTestState $state) => Endpoints::attribute((string) $state->getSubject()['logout'], 'Max-Age'), CTGTestPredicates::equals('0'))
+    ;
+
 
 $pipelines[] = CTGTest::init('POST /me/email/revert clears the cookie — every session was revoked, so the stored value is worthless')
     ->stage('log in, change the address, then revert it with the emailed revert token', function (CTGTestState $state) use ($prWorld) {

@@ -12,6 +12,13 @@ declare(strict_types=1);
 // requirement is `created_at` ascending and a fixed clock would make
 // every record tie.
 //
+// Since the 2026-08-23 amendment none of the three takes a token
+// parameter: "mine" is resolved through Session Identity from the
+// presented access token's `jti`, so the sessions are started through
+// Fixture::sessions() (which goes through `startSession` and therefore
+// writes the binding) and the actor is the claim array that session's
+// own access token carries.
+//
 // All-fakes: the shared world in CTGUserbaseFixture.
 
 require_once __DIR__ . '/CTGUserbaseFixture.php';
@@ -23,26 +30,21 @@ use CTG\Userbase\Tests\CTGUserbaseFixture as Fixture;
 
 $pipelines = [];
 
-// A world holding one user and three sessions, minted a second apart.
+// A world holding one user and three sessions, minted a second apart
+// through startSession — so each carries the access-token binding
+// Session Identity reads, and each element is what Fixture::session()
+// returns.
 $smWorld = static function (?array $users = null): array {
     $world = Fixture::world(['users' => $users ?? [Fixture::userRecord()]]);
-    $world['sessions'] = [];
-    foreach ([['1.1.1.1', 'UA one'], ['2.2.2.2', 'UA two'], ['3.3.3.3', 'UA three']] as $index => $device) {
-        $world['clock']->set(Fixture::NOW + $index);
-        $world['sessions'][] = $world['token_lifecycle']->issueRefreshToken('u1', [
-            'ip' => $device[0], 'user_agent' => $device[1],
-        ]);
-    }
-    $world['clock']->set(Fixture::NOW + 10);
+    $world['sessions'] = Fixture::sessions($world, 3);
     return $world;
 };
 
-$pipelines[] = CTGTest::init('listSessions with three active tokens — three summaries ordered by created_at ascending, with current: true on exactly the one matching the supplied token')
+$pipelines[] = CTGTest::init('listSessions with three active tokens — three summaries ordered by created_at ascending, with current: true on exactly the one bound to the presented access token jti and false on the other two; no token parameter is supplied')
     ->stage('list the sessions from inside the second one', function (CTGTestState $state) use ($smWorld) {
             $world = $smWorld();
             $world['result'] = $world['auth']->listSessions([
-                'actor' => Fixture::actor(),
-                'current_refresh_token' => $world['sessions'][1]['token'],
+                'actor' => $world['sessions'][1]['actor'],
             ]);
             return $world;
         })
@@ -50,14 +52,24 @@ $pipelines[] = CTGTest::init('listSessions with three active tokens — three su
     ->assert('ordered by created_at ascending', fn(CTGTestState $state) => array_column($state->getSubject()['result'], 'created_at'), CTGTestPredicates::equals([Fixture::NOW, Fixture::NOW + 1, Fixture::NOW + 2]))
     ->assert('each is the session summary shape', fn(CTGTestState $state) => array_keys($state->getSubject()['result'][0]), CTGTestPredicates::equals(['id', 'ip', 'user_agent', 'created_at', 'last_used_at', 'current']))
     ->assert('exactly one carries current: true', fn(CTGTestState $state) => count(array_filter($state->getSubject()['result'], static fn(array $one): bool => $one['current'] === true)), CTGTestPredicates::equals(1))
-    ->assert('and it is the one matching the supplied token', fn(CTGTestState $state) => array_values(array_filter(
+    ->assert('and it is the one the access token names', fn(CTGTestState $state) => array_values(array_filter(
             $state->getSubject()['result'],
             static fn(array $one): bool => $one['current'] === true
         ))[0]['id'] === $state->getSubject()['sessions'][1]['record']['id'], CTGTestPredicates::isTrue())
-    ->assert('with no current token supplied, none is current', fn(CTGTestState $state) => count(array_filter(
-            $state->getSubject()['auth']->listSessions(['actor' => Fixture::actor()]),
-            static fn(array $one): bool => $one['current'] === true
-        )), CTGTestPredicates::equals(0))
+    ->assert('and the other two carry current: false, never an absent key', fn(CTGTestState $state) => array_values(array_filter(
+            array_column($state->getSubject()['result'], 'current'),
+            static fn(bool $one): bool => $one === false
+        )), CTGTestPredicates::equals([false, false]))
+    ;
+
+$pipelines[] = CTGTest::init('listSessions with an actor whose jti names no refresh record — every summary comes back with current: false')
+    ->stage('list the sessions with a hand-built actor', function (CTGTestState $state) use ($smWorld) {
+            $world = $smWorld();
+            $world['result'] = $world['auth']->listSessions(['actor' => Fixture::actor()]);
+            return $world;
+        })
+    ->assert('three summaries came back', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::hasCount(3))
+    ->assert('and none is current', fn(CTGTestState $state) => array_column($state->getSubject()['result'], 'current'), CTGTestPredicates::equals([false, false, false]))
     ;
 
 $pipelines[] = CTGTest::init('Summaries contain no token_hash field')
@@ -119,24 +131,35 @@ $pipelines[] = CTGTest::init('revokeSession for a session belonging to another u
     ->assert('the other user session is untouched', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->findById($state->getSubject()['other']['record']['id'])['revoked_at'], CTGTestPredicates::isNull())
     ;
 
-$pipelines[] = CTGTest::init('revokeOtherSessions with three active sessions and a current token — returns count: 2, and the current session still refreshes')
-    ->stage('revoke everything but the second session', function (CTGTestState $state) use ($smWorld) {
+$pipelines[] = CTGTest::init('revokeOtherSessions with three active sessions, called with the first session access token — returns count: 2, that session still refreshes, and the other two do not')
+    ->stage('revoke everything but the first session', function (CTGTestState $state) use ($smWorld) {
             $world = $smWorld();
             $world['result'] = $world['auth']->revokeOtherSessions([
-                'actor' => Fixture::actor(),
-                'current_refresh_token' => $world['sessions'][1]['token'],
+                'actor' => $world['sessions'][0]['actor'],
             ]);
             $world['refreshType'] = Fixture::type(fn() => $world['auth']->refresh([
-                'refresh_token' => $world['sessions'][1]['token'], 'ip' => '2.2.2.2', 'user_agent' => 'UA two',
+                'refresh_token' => $world['sessions'][0]['token'], 'ip' => '1.1.1.1', 'user_agent' => 'UA 1',
             ]));
             return $world;
         })
     ->assert('the result carries the status and the count', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::equals(['status' => 'revoked', 'count' => 2]))
-    ->assert('and the current session still refreshes', fn(CTGTestState $state) => $state->getSubject()['refreshType'], CTGTestPredicates::equals('NO_THROW'))
-    ->assert('with no current token supplied it revokes everything', function (CTGTestState $state) use ($smWorld) {
+    ->assert('and that session still refreshes', fn(CTGTestState $state) => $state->getSubject()['refreshType'], CTGTestPredicates::equals('NO_THROW'))
+    ->assert('the second does not', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][1]['token'], 'ip' => '2.2.2.2', 'user_agent' => 'UA 2',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
+    ->assert('and neither does the third', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][2]['token'], 'ip' => '3.3.3.3', 'user_agent' => 'UA 3',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
+    ;
+
+$pipelines[] = CTGTest::init('revokeOtherSessions with an actor whose jti names no refresh record — returns count: 3; every session including the caller own is revoked')
+    ->stage('revoke the others with a hand-built actor', function (CTGTestState $state) use ($smWorld) {
             $world = $smWorld();
-            return $world['auth']->revokeOtherSessions(['actor' => Fixture::actor()]);
-        }, CTGTestPredicates::equals(['status' => 'revoked', 'count' => 3]))
+            $world['result'] = $world['auth']->revokeOtherSessions(['actor' => Fixture::actor()]);
+            return $world;
+        })
+    ->assert('the count is three', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::equals(['status' => 'revoked', 'count' => 3]))
+    ->assert('and nothing is left active', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10), CTGTestPredicates::equals([]))
     ;
 
 return $pipelines;

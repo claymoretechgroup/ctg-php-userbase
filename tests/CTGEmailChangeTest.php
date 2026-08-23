@@ -210,7 +210,7 @@ $pipelines[] = CTGTest::init('RECOVERY_CODE_USED is dispatched on the recovery-c
 
 // ── confirmEmailChange ─────────────────────────────────────────
 
-$pipelines[] = CTGTest::init('confirmEmailChange with the token — the email is updated, pending_email cleared, the mailer recorded EMAIL_CHANGE_NOTICE to the PREVIOUS address carrying a revert token, and other sessions revoked')
+$pipelines[] = CTGTest::init('confirmEmailChange with the token — the email is updated, pending_email cleared, the mailer recorded EMAIL_CHANGE_NOTICE to the PREVIOUS address carrying a revert token, and EVERY session revoked')
     ->stage('stage and confirm', function (CTGTestState $state) use ($ecStaged) {
             $world = $ecStaged();
             $world['token_lifecycle']->issueRefreshToken('u1', ['ip' => '1.1.1.1', 'user_agent' => 'UA']);
@@ -225,7 +225,27 @@ $pipelines[] = CTGTest::init('confirmEmailChange with the token — the email is
     ->assert('exactly one EMAIL_CHANGE_NOTICE was dispatched', fn(CTGTestState $state) => count(Fixture::events($state->getSubject()['mailer'], Mailer::EMAIL_CHANGE_NOTICE)), CTGTestPredicates::equals(1))
     ->assert('addressed to the PREVIOUS address', fn(CTGTestState $state) => Fixture::events($state->getSubject()['mailer'], Mailer::EMAIL_CHANGE_NOTICE)[0]['recipient'], CTGTestPredicates::equals(Fixture::EMAIL))
     ->assert('carrying exactly the Mail Events payload keys', fn(CTGTestState $state) => array_keys(Fixture::events($state->getSubject()['mailer'], Mailer::EMAIL_CHANGE_NOTICE)[0]['data']), CTGTestPredicates::equals(['new_email', 'revert_token', 'expires_at']))
-    ->assert('and the sessions were revoked', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW), CTGTestPredicates::equals([]))
+    ->assert('and every session was revoked', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW), CTGTestPredicates::equals([]))
+    ;
+
+$pipelines[] = CTGTest::init('confirmEmailChange spares no session — three logins, an email change staged and confirmed, and afterwards all three refresh tokens are rejected, the one belonging to the session that requested the change included. The operation accepts no input by which a session could be spared, and none is.')
+    ->stage('log in three times, stage the change from the first session, then confirm it', function (CTGTestState $state) use ($ecStaged) {
+            $world = $ecStaged();
+            $world['sessions'] = Fixture::sessions($world, 3);
+            $world['result'] = $world['auth']->confirmEmailChange(['token' => $world['token']]);
+            return $world;
+        })
+    ->assert('nothing is left active', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 10), CTGTestPredicates::equals([]))
+    ->assert('the first session refresh token is rejected', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][0]['token'], 'ip' => '1.1.1.1', 'user_agent' => 'UA 1',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
+    ->assert('so is the second', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][1]['token'], 'ip' => '2.2.2.2', 'user_agent' => 'UA 2',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
+    ->assert('and so is the third', fn(CTGTestState $state) => Fixture::type(fn() => $state->getSubject()['auth']->refresh([
+            'refresh_token' => $state->getSubject()['sessions'][2]['token'], 'ip' => '3.3.3.3', 'user_agent' => 'UA 3',
+        ])), CTGTestPredicates::notEquals('NO_THROW'))
+    ->assert('and the change itself went through', fn(CTGTestState $state) => $state->getSubject()['users']->findById('u1')['pending_email'], CTGTestPredicates::isNull())
     ;
 
 $pipelines[] = CTGTest::init('confirmEmailChange when pending_email was cleared in the meantime — rejected, EMAIL_CHANGE_NOT_PENDING')

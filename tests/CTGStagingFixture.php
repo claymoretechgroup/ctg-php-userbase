@@ -274,21 +274,27 @@ final class CTGStagingFixture {
 
         $db     = self::db();
         $random = CTGScriptedRandom::init(['octets' => self::stream()]);
+        // All nine storages take the clock, uniformly, the ones that
+        // never stamp a time included — the 2026-08-23 amendment's
+        // construction shape, and what makes Release Gate 1's grep for
+        // time() a whole-namespace assertion.
+        $clock  = CTGFixedClock::init(['now' => $options['now'] ?? self::NOW]);
+        $bind   = ['db' => $db, 'random' => $random, 'clock' => $clock];
 
         return [
             'db'              => $db,
-            'clock'           => CTGFixedClock::init(['now' => $options['now'] ?? self::NOW]),
+            'clock'           => $clock,
             'random'          => $random,
             'mailer'          => CTGRecordingMailer::init(),
-            'users'           => CTGMySQLUserStorage::init(['db' => $db, 'random' => $random]),
-            'roles'           => CTGMySQLRoleStorage::init(['db' => $db, 'random' => $random]),
-            'groups'          => CTGMySQLGroupStorage::init(['db' => $db, 'random' => $random]),
-            'permissions'     => CTGMySQLPermissionStorage::init(['db' => $db, 'random' => $random]),
-            'refresh_tokens'  => CTGMySQLRefreshTokenStorage::init(['db' => $db, 'random' => $random]),
-            'one_time_tokens' => CTGMySQLOneTimeTokenStorage::init(['db' => $db, 'random' => $random]),
-            'recovery_codes'  => CTGMySQLRecoveryCodeStorage::init(['db' => $db, 'random' => $random]),
-            'login_attempts'  => CTGMySQLLoginAttemptStorage::init(['db' => $db, 'random' => $random]),
-            'used_jtis'       => CTGMySQLUsedJTIStorage::init(['db' => $db, 'random' => $random]),
+            'users'           => CTGMySQLUserStorage::init($bind),
+            'roles'           => CTGMySQLRoleStorage::init($bind),
+            'groups'          => CTGMySQLGroupStorage::init($bind),
+            'permissions'     => CTGMySQLPermissionStorage::init($bind),
+            'refresh_tokens'  => CTGMySQLRefreshTokenStorage::init($bind),
+            'one_time_tokens' => CTGMySQLOneTimeTokenStorage::init($bind),
+            'recovery_codes'  => CTGMySQLRecoveryCodeStorage::init($bind),
+            'login_attempts'  => CTGMySQLLoginAttemptStorage::init($bind),
+            'used_jtis'       => CTGMySQLUsedJTIStorage::init($bind),
         ];
     }
 

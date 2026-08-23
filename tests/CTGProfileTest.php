@@ -187,4 +187,31 @@ $pipelines[] = CTGTest::init('The returned profile carries roles, not role, and 
     ->assert('a grouped user carries their memberships', fn(CTGTestState $state) => $state->getSubject()['grouped']['group_ids'], CTGTestPredicates::equals([1]))
     ;
 
+$pipelines[] = CTGTest::init('updateProfile({actor, name: <exactly 255 characters>}) — accepted, and the stored name is the full 255 characters (boundary)')
+    ->stage('rename to exactly the limit', function (CTGTestState $state) use ($pfWorld) {
+            $world = $pfWorld(['name' => 'Original']);
+            $world['result'] = $world['auth']->updateProfile([
+                'actor' => Fixture::actor(), 'name' => str_repeat('n', 255),
+            ]);
+            return $world;
+        })
+    ->assert('the stored name is 255 characters long', fn(CTGTestState $state) => mb_strlen((string) $state->getSubject()['users']->findById('u1')['name'], 'UTF-8'), CTGTestPredicates::equals(255))
+    ->assert('and nothing was truncated', fn(CTGTestState $state) => $state->getSubject()['users']->findById('u1')['name'], CTGTestPredicates::equals(str_repeat('n', 255)))
+    ->assert('the returned profile shows the same value', fn(CTGTestState $state) => $state->getSubject()['result']['name'], CTGTestPredicates::equals(str_repeat('n', 255)))
+    ;
+
+$pipelines[] = CTGTest::init('updateProfile({actor, name: <256 characters>}) — rejected, INVALID_ARGUMENT naming name, and the stored name is unchanged')
+    ->stage('rename to one over the limit', function (CTGTestState $state) use ($pfWorld) {
+            $world = $pfWorld(['name' => 'Original']);
+            $world['error'] = Fixture::error(fn() => $world['auth']->updateProfile([
+                'actor' => Fixture::actor(), 'name' => str_repeat('n', 256),
+            ]));
+            return $world;
+        })
+    ->assert('rejected as INVALID_ARGUMENT', fn(CTGTestState $state) => $state->getSubject()['error']?->type, CTGTestPredicates::equals('INVALID_ARGUMENT'))
+    ->assert('with a message naming the field', fn(CTGTestState $state) => str_contains((string) $state->getSubject()['error']?->msg, 'name'), CTGTestPredicates::isTrue())
+    ->assert('the stored name is unchanged', fn(CTGTestState $state) => $state->getSubject()['users']->findById('u1')['name'], CTGTestPredicates::equals('Original'))
+    ->assert('and nothing was written', fn(CTGTestState $state) => $state->getSubject()['users']->modifiedIds(), CTGTestPredicates::equals([]))
+    ;
+
 return $pipelines;

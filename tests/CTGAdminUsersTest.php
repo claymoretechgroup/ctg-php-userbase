@@ -379,4 +379,34 @@ $pipelines[] = CTGTest::init('getProfile for a deleted user id — rejected, USE
     ->assert('rejected as USER_NOT_FOUND', fn(CTGTestState $state) => $state->getSubject()['type'], CTGTestPredicates::equals('USER_NOT_FOUND'))
     ;
 
+$pipelines[] = CTGTest::init('adminCreateUser and adminUpdateUser enforce the identical 255-character name limit — 256 is INVALID_ARGUMENT from both and no over-long name reaches storage, while 255 is stored whole')
+    ->stage('submit 256 and then 255 characters of name through both admin writers', function (CTGTestState $state) use ($auWorld, $auFive) {
+            $world = $auWorld($auFive());
+            $world['createError'] = Fixture::error(fn() => $world['admin_ops']->adminCreateUser([
+                'actor' => Fixture::admin(), 'email' => 'new@example.com',
+                'password' => Fixture::PASSWORD, 'name' => str_repeat('n', 256),
+            ]));
+            $world['updateError'] = Fixture::error(fn() => $world['admin_ops']->adminUpdateUser([
+                'actor' => Fixture::admin(), 'user_id' => 'u1', 'name' => str_repeat('n', 256),
+            ]));
+            $world['afterFail'] = $world['users']->findById('u1')['name'];
+            $world['created'] = $world['admin_ops']->adminCreateUser([
+                'actor' => Fixture::admin(), 'email' => 'ok@example.com',
+                'password' => Fixture::PASSWORD, 'name' => str_repeat('n', 255),
+            ]);
+            $world['admin_ops']->adminUpdateUser([
+                'actor' => Fixture::admin(), 'user_id' => 'u1', 'name' => str_repeat('n', 255),
+            ]);
+            return $world;
+        })
+    ->assert('adminCreateUser rejected it as INVALID_ARGUMENT', fn(CTGTestState $state) => $state->getSubject()['createError']?->type, CTGTestPredicates::equals('INVALID_ARGUMENT'))
+    ->assert('naming the field', fn(CTGTestState $state) => str_contains((string) $state->getSubject()['createError']?->msg, 'name'), CTGTestPredicates::isTrue())
+    ->assert('and created nothing', fn(CTGTestState $state) => $state->getSubject()['users']->findByEmail('new@example.com'), CTGTestPredicates::isNull())
+    ->assert('adminUpdateUser rejected it as INVALID_ARGUMENT', fn(CTGTestState $state) => $state->getSubject()['updateError']?->type, CTGTestPredicates::equals('INVALID_ARGUMENT'))
+    ->assert('naming the field too', fn(CTGTestState $state) => str_contains((string) $state->getSubject()['updateError']?->msg, 'name'), CTGTestPredicates::isTrue())
+    ->assert('and wrote nothing — the record still carries the name it had', fn(CTGTestState $state) => $state->getSubject()['afterFail'], CTGTestPredicates::isNull())
+    ->assert('exactly 255 is accepted by adminCreateUser', fn(CTGTestState $state) => mb_strlen((string) $state->getSubject()['created']['name'], 'UTF-8'), CTGTestPredicates::equals(255))
+    ->assert('and by adminUpdateUser', fn(CTGTestState $state) => $state->getSubject()['users']->findById('u1')['name'], CTGTestPredicates::equals(str_repeat('n', 255)))
+    ;
+
 return $pipelines;

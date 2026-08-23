@@ -74,23 +74,27 @@ $pipelines[] = CTGStagingTest::init('the jti is the primary key: a second insert
     ->assert('and it is the first entry — the second did not overwrite its purpose', fn(CTGTestState $state) => $state->getSubject()['record']['purpose'], CTGTestPredicates::equals('mfa_pending'))
     ;
 
-$pipelines[] = CTGStagingTest::init('markConsumed stamps consumed_at once and the entry stays findable; a second consumption restamps the same row rather than adding one')
+$pipelines[] = CTGStagingTest::init('markConsumed is a CONDITIONAL write against the real table — 1 on the call that claims the identifier, 0 on a second call and on an unknown jti, and the timestamp the first call wrote is never overwritten')
     ->stage('consume a jti, then consume it again', function (CTGTestState $state) use ($jtiUser, $jtiA) {
             $world = Staging::storages();
             $world['used_jtis']->insert(Staging::jtiRecord($jtiA, $jtiUser($world)));
-            $world['used_jtis']->markConsumed($jtiA, 1500);
+            $world['changedFirst'] = $world['used_jtis']->markConsumed($jtiA, 1500);
             $world['first'] = $world['used_jtis']->find($jtiA);
-            $world['used_jtis']->markConsumed($jtiA, 1600);
+            $world['changedSecond'] = $world['used_jtis']->markConsumed($jtiA, 1600);
             $world['second'] = $world['used_jtis']->find($jtiA);
             $world['count']  = Staging::scalar('SELECT COUNT(*) FROM used_jtis');
             $world['absent'] = Staging::threw(fn() => $world['used_jtis']->markConsumed(str_repeat('0', 32), 1500));
+            $world['changedAbsent'] = $world['used_jtis']->markConsumed(str_repeat('0', 32), 1500);
             return $world;
         })
     ->assert('the entry is still there after being consumed', fn(CTGTestState $state) => $state->getSubject()['first'], CTGTestPredicates::isNotNull())
+    ->assert('the first call reports one row changed', fn(CTGTestState $state) => $state->getSubject()['changedFirst'], CTGTestPredicates::equals(1))
     ->assert('carrying the instant it was consumed', fn(CTGTestState $state) => $state->getSubject()['first']['consumed_at'], CTGTestPredicates::equals(1500))
-    ->assert('a second consumption restamps the row', fn(CTGTestState $state) => $state->getSubject()['second']['consumed_at'], CTGTestPredicates::equals(1600))
+    ->assert('a second consumption changes nothing', fn(CTGTestState $state) => $state->getSubject()['changedSecond'], CTGTestPredicates::equals(0))
+    ->assert('and leaves the first caller timestamp in place', fn(CTGTestState $state) => $state->getSubject()['second']['consumed_at'], CTGTestPredicates::equals(1500))
     ->assert('and adds no row', fn(CTGTestState $state) => (int) $state->getSubject()['count'], CTGTestPredicates::equals(1))
     ->assert('consuming a jti that is not there raises nothing', fn(CTGTestState $state) => $state->getSubject()['absent'], CTGTestPredicates::equals('NO_THROW'))
+    ->assert('and reports zero rows changed', fn(CTGTestState $state) => $state->getSubject()['changedAbsent'], CTGTestPredicates::equals(0))
     ;
 
 $pipelines[] = CTGStagingTest::init('incrementFailure returns the NEW count each time and persists it — the value the MFA attempt ceiling is compared against')
