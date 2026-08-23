@@ -68,7 +68,10 @@ $env = static function (string $name, ?string $default = null): string {
 
 $clock  = CTGSystemClock::init();
 $random = CTGSystemRandom::init();
-$hasher = CTGPasswordHasher::init(['random' => $random, 'clock' => $clock]);
+// NOT a storage: the hasher's construction shape is {random, algo?, options?} and it reads no clock.
+// The 2026-08-23 clock ruling binds the NINE STORAGES; passing one here would declare a dependency
+// the class does not have and silently ignores.
+$hasher = CTGPasswordHasher::init(['random' => $random]);
 $cipher = CTGSodiumSecretCipher::init([
     // 32 raw octets, base64-encoded in the environment
     'key'    => (string) base64_decode($env('USERBASE_SECRETBOX_KEY'), true),
