@@ -13,9 +13,10 @@ class CTGMySQLLoginAttemptStorage implements Interfaces\LoginAttemptStorage {
     /* Instance Properties */
     private CTGDB $_db;
     private Interfaces\RandomSource $_random;
+    private Interfaces\Clock $_clock;
 
-    // CONSTRUCTOR :: {db:ctgdb, random:randomSource} -> $this
-    // NOTE: `login_attempts` is AUTO_INCREMENT and mints no identifier here; `random` is taken for the uniform construction shape every storage shares
+    // CONSTRUCTOR :: {db:ctgdb, random:randomSource, clock:clock} -> $this
+    // NOTE: `login_attempts` is AUTO_INCREMENT and mints no identifier here; `random` and `clock` are taken for the uniform construction shape every storage shares
     public function __construct(array $config) {
         $db = $config['db'] ?? null;
         if (!$db instanceof CTGDB) {
@@ -25,8 +26,19 @@ class CTGMySQLLoginAttemptStorage implements Interfaces\LoginAttemptStorage {
         if (!$random instanceof Interfaces\RandomSource) {
             throw new CTGUserbaseError('INVALID_ARGUMENT', 'CTGMySQLLoginAttemptStorage: random is not bound');
         }
+
+        // The Clock port. REQUIRED on all nine storages, uniformly, the ones that never
+        // stamp a time included — a construction shape that varied port by port would ask a
+        // reader to remember which storages stamp times, and that knowledge decays. There is
+        // deliberately NO wall-clock fallback: a fallback is a time read a conformance run can
+        // neither see nor replace, and it fails Release Gate 1 as surely as the platform primitive does.
+        $clock = $config['clock'] ?? null;
+        if (!$clock instanceof Interfaces\Clock) {
+            throw new CTGUserbaseError('INVALID_ARGUMENT', 'CTGMySQLLoginAttemptStorage: clock is not bound');
+        }
         $this->_db     = $db;
         $this->_random = $random;
+        $this->_clock  = $clock;
     }
 
     /**
@@ -74,7 +86,7 @@ class CTGMySQLLoginAttemptStorage implements Interfaces\LoginAttemptStorage {
      *
      */
 
-    // Static Factory Method :: {db:ctgdb, random:randomSource} -> ctgMySQLLoginAttemptStorage
+    // Static Factory Method :: {db:ctgdb, random:randomSource, clock:clock} -> ctgMySQLLoginAttemptStorage
     public static function init(array $config): static {
         return new static($config);
     }

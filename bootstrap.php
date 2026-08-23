@@ -68,7 +68,7 @@ $env = static function (string $name, ?string $default = null): string {
 
 $clock  = CTGSystemClock::init();
 $random = CTGSystemRandom::init();
-$hasher = CTGPasswordHasher::init(['random' => $random]);
+$hasher = CTGPasswordHasher::init(['random' => $random, 'clock' => $clock]);
 $cipher = CTGSodiumSecretCipher::init([
     // 32 raw octets, base64-encoded in the environment
     'key'    => (string) base64_decode($env('USERBASE_SECRETBOX_KEY'), true),
@@ -123,9 +123,9 @@ $db = CTGDB::init([
     'password' => $env('DB_PASSWORD'),
 ]);
 
-$roles       = CTGMySQLRoleStorage::init(['db' => $db, 'random' => $random]);
+$roles       = CTGMySQLRoleStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]);
 $groups      = CTGMySQLGroupStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]);
-$permissions = CTGMySQLPermissionStorage::init(['db' => $db, 'random' => $random]);
+$permissions = CTGMySQLPermissionStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]);
 
 /* The one configuration map both operation classes consume */
 
@@ -149,11 +149,11 @@ $config = [
     'roles'           => $roles,
     'groups'          => $groups,
     'permissions'     => $permissions,
-    'refresh_tokens'  => CTGMySQLRefreshTokenStorage::init(['db' => $db, 'random' => $random]),
-    'one_time_tokens' => CTGMySQLOneTimeTokenStorage::init(['db' => $db, 'random' => $random]),
+    'refresh_tokens'  => CTGMySQLRefreshTokenStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]),
+    'one_time_tokens' => CTGMySQLOneTimeTokenStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]),
     'recovery_codes'  => CTGMySQLRecoveryCodeStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]),
-    'login_attempts'  => CTGMySQLLoginAttemptStorage::init(['db' => $db, 'random' => $random]),
-    'used_jtis'       => CTGMySQLUsedJTIStorage::init(['db' => $db, 'random' => $random]),
+    'login_attempts'  => CTGMySQLLoginAttemptStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]),
+    'used_jtis'       => CTGMySQLUsedJTIStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]),
 ];
 
 /* The five core services, over that same map */
