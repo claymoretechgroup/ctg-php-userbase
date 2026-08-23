@@ -6,6 +6,7 @@ namespace CTG\Userbase\Storage;
 use CTG\DB\CTGDB;
 use CTG\Userbase\CTGUserbaseError;
 use CTG\Userbase\Interfaces;
+use CTG\Userbase\Util\CTGSystemClock;
 
 // CTGDB binding of the UserStorage port — the `users` row and its `user_group_members` edges, read back as one record
 // NOTE: `group_ids` is NOT a column: it is assembled from the junction by a second query, ascending by group_id, and is [] rather than absent
@@ -36,8 +37,9 @@ class CTGMySQLUserStorage implements Interfaces\UserStorage {
     /* Instance Properties */
     private CTGDB $_db;
     private Interfaces\RandomSource $_random;
+    private Interfaces\Clock $_clock;
 
-    // CONSTRUCTOR :: {db:ctgdb, random:randomSource} -> $this
+    // CONSTRUCTOR :: {db:ctgdb, random:randomSource, clock?:clock} -> $this
     public function __construct(array $config) {
         $db = $config['db'] ?? null;
         if (!$db instanceof CTGDB) {
@@ -47,8 +49,18 @@ class CTGMySQLUserStorage implements Interfaces\UserStorage {
         if (!$random instanceof Interfaces\RandomSource) {
             throw new CTGUserbaseError('INVALID_ARGUMENT', 'CTGMySQLUserStorage: random is not bound');
         }
+        // The Clock port, so no storage reads the wall clock directly (Release Gate 1).
+        // Optional with a CTGSystemClock default: the construction shape the spec fixes is
+        // {db, random}, and widening it to REQUIRE a clock would break every caller built
+        // against that shape. A conformance run substitutes it by passing one.
+        $clock = $config['clock'] ?? CTGSystemClock::init();
+        if (!$clock instanceof Interfaces\Clock) {
+            throw new CTGUserbaseError('INVALID_ARGUMENT', 'CTGMySQLUserStorage: clock is not a Clock');
+        }
+
         $this->_db     = $db;
         $this->_random = $random;
+        $this->_clock  = $clock;
     }
 
     /**
@@ -184,7 +196,7 @@ class CTGMySQLUserStorage implements Interfaces\UserStorage {
             . "    SET roles      = JSON_REMOVE(roles, JSON_UNQUOTE(JSON_SEARCH(roles, 'one', ?, '|'))),"
             . '        updated_at = ?'
             . '  WHERE JSON_CONTAINS(roles, JSON_QUOTE(?))',
-            [$this->_likePattern($roleName), time(), $roleName]
+            [$this->_likePattern($roleName), $this->_clock->now(), $roleName]
         );
     }
 
@@ -338,7 +350,7 @@ class CTGMySQLUserStorage implements Interfaces\UserStorage {
      *
      */
 
-    // Static Factory Method :: {db:ctgdb, random:randomSource} -> ctgMySQLUserStorage
+    // Static Factory Method :: {db:ctgdb, random:randomSource, clock?:clock} -> ctgMySQLUserStorage
     public static function init(array $config): static {
         return new static($config);
     }

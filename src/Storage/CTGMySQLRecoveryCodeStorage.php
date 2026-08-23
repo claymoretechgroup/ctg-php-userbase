@@ -6,6 +6,7 @@ namespace CTG\Userbase\Storage;
 use CTG\DB\CTGDB;
 use CTG\Userbase\CTGUserbaseError;
 use CTG\Userbase\Interfaces;
+use CTG\Userbase\Util\CTGSystemClock;
 
 // CTGDB binding of the RecoveryCodeStorage port — a user's MFA recovery codes
 // NOTE: findByHash carries NO used_at predicate: an unused-only lookup collapses "never issued" and "already spent" into one null
@@ -14,8 +15,9 @@ class CTGMySQLRecoveryCodeStorage implements Interfaces\RecoveryCodeStorage {
     /* Instance Properties */
     private CTGDB $_db;
     private Interfaces\RandomSource $_random;
+    private Interfaces\Clock $_clock;
 
-    // CONSTRUCTOR :: {db:ctgdb, random:randomSource} -> $this
+    // CONSTRUCTOR :: {db:ctgdb, random:randomSource, clock?:clock} -> $this
     public function __construct(array $config) {
         $db = $config['db'] ?? null;
         if (!$db instanceof CTGDB) {
@@ -25,8 +27,18 @@ class CTGMySQLRecoveryCodeStorage implements Interfaces\RecoveryCodeStorage {
         if (!$random instanceof Interfaces\RandomSource) {
             throw new CTGUserbaseError('INVALID_ARGUMENT', 'CTGMySQLRecoveryCodeStorage: random is not bound');
         }
+        // The Clock port, so no storage reads the wall clock directly (Release Gate 1).
+        // Optional with a CTGSystemClock default: the construction shape the spec fixes is
+        // {db, random}, and widening it to REQUIRE a clock would break every caller built
+        // against that shape. A conformance run substitutes it by passing one.
+        $clock = $config['clock'] ?? CTGSystemClock::init();
+        if (!$clock instanceof Interfaces\Clock) {
+            throw new CTGUserbaseError('INVALID_ARGUMENT', 'CTGMySQLRecoveryCodeStorage: clock is not a Clock');
+        }
+
         $this->_db     = $db;
         $this->_random = $random;
+        $this->_clock  = $clock;
     }
 
     /**
@@ -45,7 +57,7 @@ class CTGMySQLRecoveryCodeStorage implements Interfaces\RecoveryCodeStorage {
         try {
             $this->_db->execute('DELETE FROM recovery_codes WHERE user_id = ?', [$userId]);
             if ($hashes !== []) {
-                $now    = time();
+                $now    = $this->_clock->now();
                 $tuples = implode(', ', array_fill(0, count($hashes), '(?, ?, ?, ?, ?)'));
                 $values = [];
                 foreach ($hashes as $hash) {
@@ -121,7 +133,7 @@ class CTGMySQLRecoveryCodeStorage implements Interfaces\RecoveryCodeStorage {
      *
      */
 
-    // Static Factory Method :: {db:ctgdb, random:randomSource} -> ctgMySQLRecoveryCodeStorage
+    // Static Factory Method :: {db:ctgdb, random:randomSource, clock?:clock} -> ctgMySQLRecoveryCodeStorage
     public static function init(array $config): static {
         return new static($config);
     }
