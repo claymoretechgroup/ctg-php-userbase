@@ -209,40 +209,27 @@ class CTGUserbaseHTTP {
         return CTGResponse::initNoContent($headers);
     }
 
-    // :: ctgUserbaseError, ARRAY<STRING,STRING|[STRING]> -> ctgResponse
-    // Turns a core error into what the client sees, dispatching on the envelope shape toHTTPError produced
-    // NOTE: THROWS CTGServerError for every MAP-shaped envelope — the lifecycle emits it, gates its details against the server's expose_error_details, and sends its headers
-    // NOTE: RETURNS a CTGResponse only for the plain-STRING 401 envelope, which no thrown error can produce
-    // NOTE: The call site is uniform either way — `return $http->failure($e)`
-    // WARNING: This is the one method in this library whose control flow depends on its argument, and it is deliberate
-    public function failure(CTGUserbaseError $e, array $headers = []): CTGResponse {
+    // :: ctgUserbaseError, ARRAY<STRING,STRING|[STRING]> -> NEVER
+    // Turns a core error into what the client sees and THROWS it — every failure shape, without exception
+    // NOTE: A MAP-shaped envelope becomes a constructed CTGServerError carrying this library's own type name
+    // NOTE: The plain-STRING 401 envelope becomes CTGServerError::unauthenticated, api-server 2.1's only producer of the STRING result form
+    // NOTE: The lifecycle emits either one, gates its details against the server's expose_error_details, and sends its headers
+    // NOTE: The call site stays `return $http->failure($e)` — the return is dead syntax kept for symmetry with success() and noContent()
+    // NOTE: The branch is on the envelope's SHAPE and not on the status; the status the mapping carries for the STRING family is the 401 the factory hard-codes
+    public function failure(CTGUserbaseError $e, array $headers = []): never {
         ['status' => $status, 'envelope' => $envelope] = $this->toHTTPError($e, true);
 
-        if (is_array($envelope)) {
-            throw new CTGServerError(
-                $envelope['type'],
-                $envelope['message'],
-                $status,
-                $envelope['details'] ?? null,
-                $headers
-            );
+        if (!is_array($envelope)) {
+            // The message IS the whole result, so there is nowhere to put details and the factory takes none
+            throw CTGServerError::unauthenticated($envelope, $headers);
         }
 
-        // The plain-STRING envelope — no thrown error can carry it
-        $map = ['Content-Type' => 'application/json; charset=utf-8'];
-        foreach ($headers as $name => $value) {
-            // The envelope is always JSON, so the library's own Content-Type wins;
-            // a caller-supplied one is skipped rather than emitted as a second, conflicting header line
-            if (strcasecmp((string) $name, 'Content-Type') === 0) {
-                continue;
-            }
-            $map[(string) $name] = $value;
-        }
-
-        return CTGResponse::initRaw(
+        throw new CTGServerError(
+            $envelope['type'],
+            $envelope['message'],
             $status,
-            (string) json_encode(['success' => false, 'result' => $envelope]),
-            $map
+            $envelope['details'] ?? null,
+            $headers
         );
     }
 
