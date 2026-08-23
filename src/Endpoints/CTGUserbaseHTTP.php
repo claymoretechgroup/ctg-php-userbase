@@ -32,6 +32,15 @@ class CTGUserbaseHTTP {
     // The design doc's Error-to-HTTP Mapping, verbatim: type => [status, client message]
     // NOTE: A NULL message means the error's own msg is the client message
     // NOTE: A type absent from this map is a programming error and maps to 500 "Internal error"
+    // The wire-type collapse: internal type => the type the envelope reports. A type absent from this map goes out under its own name.
+    // NOTE: The type field must not discriminate what the STATUS was chosen to hide. SESSION_NOT_OWNED is mapped to 404 precisely so a caller
+    //       cannot tell a session belonging to someone else from one that does not exist, and a `type` of SESSION_NOT_OWNED on the wire would
+    //       tell them exactly that in the same response, for free.
+    // NOTE: This map is the ONLY place the collapse happens. Operations still THROW the precise type, application code catching a core error
+    //       still sees it, and server-side logs still record it — the collapse is at the emission boundary and nowhere earlier.
+    // NOTE: The scoped-only holder's two 403 refusals need no entry: _requireOver already throws one type with one message on both branches.
+    public const WIRE_TYPES = ['SESSION_NOT_OWNED' => 'SESSION_NOT_FOUND'];
+
     public const MAPPING = [
         'PERMISSION_DENIED'          => [403, 'Insufficient permissions'],
         'INVALID_CREDENTIALS'        => [403, 'Invalid credentials'],
@@ -150,6 +159,7 @@ class CTGUserbaseHTTP {
     // Pure mapping — the design doc's toHTTPError
     // NOTE: The envelope is the plain STRING for the thirteen authentication types and a MAP for everything else
     // NOTE: `details` is present only when the error carries data AND expose resolves true — never as a NULL
+    // NOTE: The envelope's `type` is WIRE_TYPES[$e->type] ?? $e->type; nothing else reads that map, and the thrown error keeps its precise type
     public function toHTTPError(CTGUserbaseError $e, ?bool $expose = null): array {
         if (in_array($e->type, self::AUTH_TYPES, true)) {
             return ['status' => 401, 'envelope' => self::AUTH_MESSAGE];
@@ -158,7 +168,7 @@ class CTGUserbaseHTTP {
         [$status, $message] = self::MAPPING[$e->type] ?? [500, 'Internal error'];
 
         $envelope = [
-            'type'    => $e->type,
+            'type'    => self::WIRE_TYPES[$e->type] ?? $e->type,
             'message' => $message ?? $e->msg,
         ];
         if (($expose ?? $this->_exposeErrorDetails) === true && $e->data !== null) {
