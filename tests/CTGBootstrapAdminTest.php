@@ -21,6 +21,7 @@ require_once __DIR__ . '/CTGUserbaseFixture.php';
 use CTG\Test\CTGTest;
 use CTG\Test\CTGTestState;
 use CTG\Test\Predicates\CTGTestPredicates;
+use CTG\Userbase\Interfaces\Mailer;
 use CTG\Userbase\Tests\CTGUserbaseFixture as Fixture;
 
 $pipelines = [];
@@ -60,7 +61,12 @@ $pipelines[] = CTGTest::init('The created administrator can immediately login wi
             return $world;
         })
     ->assert('the login completed', fn(CTGTestState $state) => $state->getSubject()['login']['mfa_required'], CTGTestPredicates::isFalse())
-    ->assert('and no verification step was needed', fn(CTGTestState $state) => Fixture::eventNames($state->getSubject()['mailer']), CTGTestPredicates::equals([]))
+    // ARBITRATION: the absence of EMAIL_VERIFICATION, not the emptiness of
+    // the log. The login this pipeline performs is the account's first from
+    // a device no active refresh token matches, so startSession dispatches
+    // NEW_DEVICE_LOGIN — which CTGLoginTest and CTGSessionStartRenewalTest
+    // both require, the latter explicitly for a user holding no tokens.
+    ->assert('and no verification step was needed', fn(CTGTestState $state) => Fixture::events($state->getSubject()['mailer'], Mailer::EMAIL_VERIFICATION), CTGTestPredicates::equals([]))
     ;
 
 $pipelines[] = CTGTest::init('bootstrapAdmin with a wrong secret — rejected, INVALID_CREDENTIALS; no user is created and a failed attempt is recorded')

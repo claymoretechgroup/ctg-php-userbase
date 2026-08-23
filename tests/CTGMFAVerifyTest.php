@@ -121,18 +121,33 @@ $pipelines[] = CTGTest::init('Valid mfa_token, wrong code — rejected, TOTP_COD
     ;
 
 $pipelines[] = CTGTest::init('Valid mfa_token, five wrong codes — the fifth is rejected with MFA_ATTEMPTS_EXCEEDED, and a sixth attempt with the correct code is rejected with MFA_TOKEN_CONSUMED')
-    ->stage('submit five wrong codes, moving past the attempt delay each time', function (CTGTestState $state) use ($mvChallenged, $mvSubmit) {
-            $world = $mvChallenged();
+    ->stage('submit five wrong codes at one clock value, with the attempt delay configured out of the way', function (CTGTestState $state) use ($mvSubmit) {
+            // ARBITRATION: this pipeline used to advance the clock past
+            // attempt_retry_delay between submissions, which put every
+            // submission after the first outside the challenge token's own
+            // life (mfa_pending_ttl 300 + leeway 30) and made it
+            // TOKEN_EXPIRED at verifyMFA step 2. The attempt policy is
+            // configured out of the way instead, so the clock can stand
+            // still and the JTI cap is the only thing being observed.
+            // attempt_free_failures is 6, not 5: the SIXTH submission has
+            // to pass checkAttempt too in order to reach the JTI check
+            // this case asserts, and five failures are on record by then.
+            $world = Fixture::world([
+                'users'  => [Fixture::mfaUserRecord()],
+                'config' => ['attempt_free_failures' => 6],
+            ]);
+            $world['login']  = $world['auth']->login([
+                'email' => Fixture::EMAIL, 'password' => Fixture::PASSWORD,
+                'ip' => '1.1.1.1', 'user_agent' => 'UA',
+            ]);
+            $world['claims'] = $world['jwt']->verify($world['login']['mfa_token'], 'mfa_pending');
+
             $types = [];
             for ($attempt = 0; $attempt < 5; $attempt++) {
-                // Past the retry delay, but inside the challenge's own
-                // life: the JTI cap is what this case is about.
-                $world['clock']->set(Fixture::NOW + ($attempt * 900));
-                $types[] = Fixture::type(fn() => $mvSubmit($world, ['code' => Fixture::wrongCode(Fixture::NOW + ($attempt * 900))]));
+                $types[] = Fixture::type(fn() => $mvSubmit($world, ['code' => Fixture::wrongCode()]));
             }
             $world['types'] = $types;
-            $world['clock']->set(Fixture::NOW + (5 * 900));
-            $world['sixth'] = Fixture::type(fn() => $mvSubmit($world, ['code' => Fixture::codeAt(Fixture::NOW + 4500)]));
+            $world['sixth'] = Fixture::type(fn() => $mvSubmit($world, ['code' => Fixture::codeAt()]));
             return $world;
         })
     ->assert('the first four are code failures', fn(CTGTestState $state) => array_slice($state->getSubject()['types'], 0, 4), CTGTestPredicates::equals(['TOTP_CODE_INVALID', 'TOTP_CODE_INVALID', 'TOTP_CODE_INVALID', 'TOTP_CODE_INVALID']))

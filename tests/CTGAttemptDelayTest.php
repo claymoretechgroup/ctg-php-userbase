@@ -148,6 +148,12 @@ $pipelines[] = CTGTest::init('A successful login resets the counter: after three
             $adFail($world, 3);
             $world['clock']->set(Fixture::NOW + 900);
             $world['success'] = Fixture::type(fn() => $world['auth']->login($adInput()));
+            // ARBITRATION: one second past the success. countFailuresSince
+            // skips every attempt whose created_at is <= the last success —
+            // "more recent than the identifier's last success" — so a
+            // failure recorded in the same second as the success is not a
+            // failure since it, and the counter would read 0.
+            $world['clock']->set(Fixture::NOW + 901);
             $world['after']   = $adFail($world, 2);
             return $world;
         })
@@ -205,6 +211,10 @@ $pipelines[] = CTGTest::init('refresh after twenty failed logins for the same ac
     ->stage('log in, fail twenty times, then refresh', function (CTGTestState $state) use ($adWorld, $adFail, $adInput) {
             $world = $adWorld();
             $session = $world['auth']->login($adInput());
+            // ARBITRATION: one second past the success, for the reason
+            // given in the reset-the-counter pipeline above — failures
+            // recorded in the same second as a success are not counted.
+            $world['clock']->advance(1);
             $adFail($world, 20);
             $world['type'] = Fixture::type(fn() => $world['auth']->refresh([
                 'refresh_token' => $session['state']['refresh_token'],

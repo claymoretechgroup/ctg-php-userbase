@@ -2203,8 +2203,8 @@ states it there.
 | `CTGPasswordPolicyTest` | 15 | 0 |
 | `CTGEmailVerificationTest` | 3 | 0 |
 | `CTGLoginTest` | 11 | 0 |
-| `CTGAttemptDelayTest` | 13 | 2 (entries 2 and 3 above) |
-| `CTGMFAVerifyTest` | 10 | 1 (entry 1 above) |
+| `CTGAttemptDelayTest` | 15 | 0 (was 2; see `## Arbitration`) |
+| `CTGMFAVerifyTest` | 11 | 0 (was 1; see `## Arbitration`) |
 | `CTGSessionStartRenewalTest` | 7 | 0 |
 | `CTGRefreshLogoutTest` | 16 | 1 (the endpoint case, batch 4) |
 | `CTGMFASetupTest` | 12 | 0 |
@@ -2224,7 +2224,7 @@ states it there.
 | `CTGPermissionCascadesTest` | 8 | 0 |
 | `CTGRegistryCompositionTest` | 6 | 0 |
 | `CTGPermissionLifecycleTest` | 5 | 0 |
-| `CTGBootstrapAdminTest` | 8 | 1 (entry 4 above) |
+| `CTGBootstrapAdminTest` | 9 | 0 (was 1; see `## Arbitration`) |
 | `CTGAdminUsersTest` | 22 | 0 |
 | `CTGUnknownStatusTest` | 10 | 0 |
 | `CTGZeroRolesTest` | 15 | 0 |
@@ -2250,3 +2250,36 @@ exemptions are `bootstrapAdmin`'s `roles: ["admin"]` and `register`'s
 `roles: ["user"]`, both fixed in code with `group_ids: []`. `CTGAuthOps`
 writes neither `roles` nor `group_ids` anywhere outside `register`'s
 insert.
+
+---
+
+## Arbitration
+
+The four pipelines the batch-2 implementation flagged as unsatisfiable
+were arbitrated and all four analyses accepted: **each contradicted a
+design-doc rule that other, passing pipelines depend on.** The minimal
+fix was applied to each, in one commit of its own, touching no assertion
+beyond the one named. The implementation was not changed.
+
+| # | File / pipeline | Change | Doc rule it restores |
+|---|-----------------|--------|----------------------|
+| 1 | `CTGMFAVerifyTest` — "Valid mfa_token, five wrong codes" | The world is built with `attempt_free_failures: 6` and the clock **stands still** for all six submissions, instead of advancing 900s between them | **Purpose Values / the MFA challenge's life.** The challenge token is good for `mfa_pending_ttl` (300s) plus `leeway_seconds` (30s). Advancing past `attempt_retry_delay` put every submission after the first outside that window, so `verify` step 2 answered `TOKEN_EXPIRED` before the JTI counter was reachable — and `CTGMFAVerifyTest`'s own "Expired mfa_token" pipeline requires exactly that expiry to fire at `T + 331`. Configuring the attempt policy out of the way leaves both rules exercised, each where it belongs. |
+| 2 | `CTGAttemptDelayTest` — "A successful login resets the counter" | `clock->set(NOW + 901)` between the success and the two failures that follow it | **Attempt Delay Policy.** "`countFailuresSince` counts only failures **more recent than** the identifier's last success." A failure recorded in the same second as the success is not more recent than it, so the counter read 0 where the pipeline expected 2. |
+| 3 | `CTGAttemptDelayTest` — "refresh after twenty failed logins … login itself is still throttled" | `clock->advance(1)` between the opening successful login and the twenty failures | The same rule as #2. All twenty failures shared the successful login's timestamp, so none of them counted and the closing login was never throttled. |
+| 4 | `CTGBootstrapAdminTest` — "The created administrator can immediately login without verifying their email" | The closing assertion compares `events($mailer, Mailer::EMAIL_VERIFICATION)` to `[]`, instead of `eventNames($mailer)` to `[]` | **Mail Events → `NEW_DEVICE_LOGIN`, dispatched by `startSession` only.** The login this pipeline performs is the account's first, from a device no active refresh token matches, so the notification is required — `CTGSessionStartRenewalTest` states it outright for "the very first `startSession` for a user with no tokens at all", and `CTGLoginTest` asserts it too. The pipeline's subject is verification mail, and it now says so. |
+
+**Note on #1's `6` rather than `5`.** The arbitration named
+`attempt_free_failures: 5`, which is one short: the **sixth** submission
+— the one whose whole point is to be answered `MFA_TOKEN_CONSUMED` —
+must itself pass `checkAttempt` to reach `verifyMFA` step 4, and five
+failures are on the ledger by then, so `5` throttles it into
+`TOO_MANY_ATTEMPTS`. `6` is the smallest value that does what the
+arbitration asked: put the attempt policy entirely out of this
+pipeline's way. Nothing else about the instruction changed.
+
+After the arbitration the three files are fully green:
+`CTGMFAVerifyTest` 11/0, `CTGAttemptDelayTest` 15/0,
+`CTGBootstrapAdminTest` 9/0 — **424 green, 1 red across the 32 target
+files.** The one remaining red is `CTGRefreshLogoutTest`'s closing
+pipeline, which reaches `CTGUserbaseHTTP::toHTTPError` — **batch 4's
+class, not yet written**. It is not a wrong test and needs no fix.
