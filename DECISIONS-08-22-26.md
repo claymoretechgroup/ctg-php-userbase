@@ -1155,3 +1155,184 @@ The eager-evaluation grep
 (`grep -n 'CTGTestPredicates::[a-zA-Z]*(\[\?\$state' tests/*.php`)
 returns nothing; it caught one occurrence in `CTGMFASetupTest` during the
 batch, fixed the same way batch 1 fixed its eight.
+
+### Batch 3 extends the shared fixture rather than forking it
+
+`CTGUserbaseFixture` gains `ADMIN_PERMISSIONS`, `STORAGE_METHODS`,
+`admin()`, `roleRecord()`/`groupRecord()`/`permissionRecord()`,
+`permissionWorld()`, `adminWorld()`, `armAll()`, `allRoles()` and
+`allGroups()`, and `world()` now seeds the permission registry from a
+`permissions` key. Every addition is additive; no existing helper
+changed shape, so batches 1 and 2 are untouched.
+
+`permissionWorld()` exists because the Permission Resolution, Scoped
+Resolution and predicate sections are stated against
+`CTGPermissionService` **directly** — building the whole fourteen-port
+world for `resolvePermissions([])` would make those pipelines depend on
+five services the case says nothing about. `armAll()` exists because
+five separate cases say "with every storage double configured to throw
+on any method", and naming the ~60 contract methods by hand in each is
+where an omission hides.
+
+### `effectiveRoles([], [0])`: the second half needs a group storage the doubles cannot build
+
+**Context.** The doc requires both halves of "zero is an ordinary
+identifier": `[]` when no group has id `0`, **and** that group's roles
+when one does. `CTGMemoryGroupStorage` assigns ids from a counter
+starting at 1 and overwrites any supplied id, so a group at id `0` is
+unconstructible through it.
+
+**Choice.** The first half runs on the memory double. The second half
+runs on a nine-line anonymous `Interfaces\GroupStorage` declared in
+`CTGPermissionResolutionTest.php`, holding one read-only group at id
+`0`; its writers throw.
+
+**Why.** The alternative was to drop half a case the doc explicitly says
+to assert twice ("assert both halves"). The anonymous class is still a
+fake and still goes through the port; it is local to the one pipeline
+that needs it and is not a citizen of `src/Testing`, so the spec's
+fifteen-double inventory is unaffected. **Flagged for the spec owner:**
+if `CTGMemoryGroupStorage` should honour a supplied id the way
+`CTGMemoryUserStorage` does, this pipeline collapses to one world.
+
+### The Reserved Roles "fresh deployment" case: two bindings chosen
+
+The case is "a fresh deployment with empty role storage: `register` a
+user, then `login`, then `GET /me` — succeeds".
+
+- **`register` produces a `pending` account, which `login` refuses.**
+  The pipeline verifies the address through the token the mailer
+  recorded, between the two. The case is about zero role configuration,
+  not about the pending gate, which has its own cases.
+- **"GET /me" is bound as `getProfile` with the actor built from the
+  access token the login returned** — `$jwt->verify($token)` handed
+  straight to `getProfile`, which is exactly what the endpoint layer
+  does with it. The endpoint layer is batch 4's; this does not
+  anticipate it.
+
+### "Identical in type, message, and status" is bound as type + msg + data
+
+The Missing-Target Rule's pair cases say a scoped actor's two refusals
+are "identical in type, message, and status". Status is the endpoint
+layer's mapping **of the type**, and every pair in the section carries
+the same type, so the pipelines compare `type`, `msg` and `data` and let
+the HTTP half follow. Comparing statuses directly would pull
+`toHTTPError` into a `CTGAdminOps` section for no added coverage.
+
+### The two `adminListUsers` clamp cases seed 201 users
+
+`limit: 5000` clamped to 200 is not observable against five users: every
+clamp returns the same five. The clamp pipeline therefore seeds 201
+records and asserts exactly 200 come back, and the `offset: -3` half
+asserts the page starts at the first record. It is the only pipeline in
+the batch with a population that large, and it is deliberate — a clamp
+asserted below its own ceiling asserts nothing.
+
+### "A resource gated on that string admits them" is bound as `hasPermission`
+
+The Application-Permission Lifecycle's steps 4 and 5 talk about a
+protected resource admitting the holder and refusing the admin. This
+library has no resource, and the design doc is explicit that a resource
+"matches literal strings" by asking the predicate. The pipeline
+therefore asks `hasPermission($claims, 'inventory:write')` of each
+token — that predicate **is** the gate — in addition to asserting the
+claim contents.
+
+### Doc/spec conflict: `listPermissions` with the registry throwing
+
+**Context.** The doc's Permission Registry section says
+"`listPermissions` with permission storage configured to throw — the
+reserved entries still resolve". The PHP spec gives `listPermissions`
+no catch: the operation reads the registry with `list()` and returns the
+reserved twenty-two followed by what it read.
+
+**Choice.** Bound **literally**: the double is armed on `list` and the
+pipeline asserts the twenty-two reserved entries come back.
+
+**Why.** The doc is the source of truth for behavior, and the sentence
+is unambiguous about the outcome. An implementation that propagates the
+storage fault will fail this one pipeline and nothing else, which is
+exactly the signal wanted. **Flagged for the doc/spec owners:** either
+`listPermissions` swallows a registry read failure and returns only the
+reserved catalogue — in which case the spec should say so, and say
+whether the same applies to `listRoles` — or the doc's sentence means
+only "the reserved entries need no storage read", in which case the case
+should be restated as `isRegistered`/`reservedPermissions` resolving
+under a throwing registry. The suite cannot tell which from the text.
+
+### The reserved-permission family is registered without rows, and the cases rely on it
+
+Every application permission the Role CRUD and Group CRUD sections
+compose is **seeded into the registry**, because the registry check
+precedes `mayGrant`: an unregistered `posts:write` would make every
+subset-rule case fail as `PERMISSION_NOT_FOUND` and none of them would
+be about what it says it is. Where a case is about a reserved string
+(`profile:read` in Composition Against the Registry) the registry is
+left empty on purpose, which is the case's whole point.
+
+### Group-membership cases pick a group conferring nothing where the delegation gate is not the subject
+
+`addGroupMember`/`removeGroupMember` run `mayDelegateGroup` at step 4,
+**before** the user is looked up at step 5. The "unknown `user_id`
+whatever form the actor holds `groups:update` in" case therefore uses a
+group conferring no roles for its scoped-only actor: against a group
+conferring `editor`, that actor would be refused at step 4 and the
+pipeline would assert `USER_NOT_FOUND` against a `PERMISSION_DENIED`
+that is also correct. The same reasoning picks group `1` (roles `[]`) in
+the Scoped Authority "enrolling into a group they are already in adds no
+reach" case.
+
+### `updateGroup`'s add-and-remove case needs three roles, not two
+
+The doc states two adjacent cases: `weak_group_admin` submitting
+`["reader"]` over `["editor"]` (the removal half fails though the
+addition passes), and "a single submission that both adds a permitted
+role and removes a forbidden one". Bound literally they are the same
+call. The second pipeline therefore starts from a group conferring
+`["editor", "author"]` and submits `["author", "reader"]`, so `author`
+is genuinely untouched, `reader` is a permitted addition and `editor` is
+a forbidden removal — and the assertion that **neither** change landed
+is expressible. **Flagged for the doc owner:** the two bullets read as
+one case; the second is worth restating with a role that survives the
+edit.
+
+### The "corrected value" halves of Unknown Stored Value run on fresh worlds
+
+The section's last case is "in every one of the five, correcting the
+stored value to `active` makes the same call succeed". For `verifyEmail`
+and `resetPassword` the corrected half reuses a one-time token the
+refused call already saw, and nothing in the doc says whether a call
+refused with `ACCOUNT_LOCKED` consumed it first. Both halves would then
+be asserting the consumption order rather than the revert. Each of those
+two corrected halves therefore runs on its own freshly built world with
+its own token. The refusal halves are unchanged and still assert that
+the account was not activated and the password hash did not move.
+
+### Batch 3 does not re-bind what batch 2 already reached for
+
+`bootstrapAdmin`'s attempt-policy case is stated in Attempt Delay and is
+bound in `CTGAttemptDelayTest`; `CTGBootstrapAdminTest` says so in its
+header and does not repeat it. The Administrator Bootstrap section's own
+nine cases are all new.
+
+### Final state of the batch
+
+19 files, 288 pipelines, added to batches 1 and 2's 26 files and 298
+pipelines: **45 files, 586 pipelines, 0 aborted** under
+`cd staging && make test`. The same 24 pipelines are green (batch 1's
+doubles and the TOTP fixture self-check); every pipeline in this batch
+is red for the one legitimate reason — the error on a red result is
+`Class "…" not found` for a `Services` or `Util` citizen, or a
+downstream `on null` from the stage that could not build a world.
+
+The eager-evaluation grep
+(`grep -n 'CTGTestPredicates::[a-zA-Z]*(\[\?\$state' tests/*.php`)
+returns nothing; it caught two occurrences in this batch
+(`CTGPermissionCascadesTest` and `CTGUnknownStatusTest`, both comparing
+one part of the subject with another), fixed the way batches 1 and 2
+fixed theirs. A second mechanical check was added for this batch —
+duplicate `stage`/`assert` labels inside one pipeline, which
+`CTGTest::init` rejects at build time and which surfaces as a
+**runner-level abort**, not a red pipeline. Three occurrences in
+`CTGGroupMembershipTest` were found and renamed that way.
+
