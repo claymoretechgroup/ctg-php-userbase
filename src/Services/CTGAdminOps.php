@@ -16,7 +16,10 @@ class CTGAdminOps {
     public const ADMIN_LIST_MAX_LIMIT     = 200;
 
     // The role and group name rule — one rule, shared, per Validation Rules -> Group Names
-    public const NAME_PATTERN = '/^[a-z0-9][a-z0-9_-]{0,63}$/';
+    // NOTE: The end anchor is \z, not $. PCRE's `$` also matches immediately BEFORE a final newline, so the
+    //       `$` form accepts "editor\n" and "admin\n" — a name carrying a control character, and one that is
+    //       NOT caught by _rejectReservedRole's strict comparison. \z is the true end of subject
+    public const NAME_PATTERN = '/^[a-z0-9][a-z0-9_-]{0,63}\z/';
 
     // The permission string rule: non-empty, at most 128 characters, no whitespace
     public const PERMISSION_MAX_LENGTH = 128;
@@ -383,6 +386,10 @@ class CTGAdminOps {
 
     // :: {actor:ARRAY, name:STRING} -> {status:STRING}
     // NOTE: The cascade is TWO storage calls, one per side, each made exactly once whatever the number of holders and conferring groups
+    // NOTE: Both cascades run BEFORE the registry row goes, for the reason adminDeleteUser states: a failure partway through must leave
+    //       the role PRESENT and its holders consistent, never absent with the name still stored. Deleting the row first and failing the
+    //       cascade leaves holders carrying a name that resolves to nothing — and re-creating that name silently re-confers the NEW
+    //       permissions on them, which is exactly what the doc's "Re-creating a deleted role to restore its holders: not possible" forbids
     public function deleteRole(array $input): array {
         $actor = $this->_actor($input);
         $this->_require($actor, 'roles:delete');
@@ -398,9 +405,9 @@ class CTGAdminOps {
             throw new CTGUserbaseError('PERMISSION_DENIED');
         }
 
-        $this->_roles->delete($name);
         $this->_users->removeRoleFromAll($name);
         $this->_groups->removeRoleFromAll($name);
+        $this->_roles->delete($name);
 
         return ['status' => 'deleted'];
     }
