@@ -1836,3 +1836,185 @@ stage/assert label check returns nothing; it matters more here than in
 the conformance batches, because a duplicate label would also collide
 with the skip gate's per-label directive and turn `INVALID_SKIP` into a
 whole-file abort.
+
+## Implementation
+
+Judgment calls made implementing **batch 1** — everything in `src/Util/`
+plus `CTGJWTService`, `CTGTOTPService`, `CTGRecoveryCodeService`,
+`CTGTokenLifecycle` and `CTGPermissionService`. Every entry is context,
+choice, why. Nothing under `tests/` was touched.
+
+### `verify` step 1 counts three segments but only requires TWO of them non-empty
+
+**Context.** The spec's `verify` step 1 reads "`explode('.', $token)`
+must yield exactly 3 **non-empty** segments … otherwise
+`TOKEN_MALFORMED`". The design doc's conformance case immediately below
+it says "token whose header says `alg: none` **and which carries an
+empty signature**" → `TOKEN_ALGORITHM_MISMATCH`, and
+`CTGJWTVerifyTest` forges exactly that token: `header.payload.` with a
+third segment of zero length.
+
+**Choice.** The shape gate requires three segments and a non-empty
+**header** and **payload**; an empty signature segment passes it and
+dies at step 2 on the algorithm instead.
+
+**Why.** Read literally, step 1 makes the `alg: none` case unreachable —
+every unsigned token would report `TOKEN_MALFORMED` and the doc's case
+could never pass. The doc is the sole behavioral authority and it states
+the outcome directly, twice (Error-to-HTTP table row "Token with
+`alg: none`" and the conformance case), so the spec's word "non-empty"
+is read as covering the two segments a header decode actually needs.
+The security property the step exists for is untouched: the signature is
+still verified by the engine at step 4, and a token with a *wrong*
+non-empty signature is `TOKEN_SIGNATURE_INVALID` as before. **For the
+spec owner:** step 1's wording could say "three segments, with a
+non-empty header and payload".
+
+### Error types for the JWT construction checks the doc does not type
+
+**Context.** The doc's Jwt → Construction gives `SIGNING_KEY_INVALID`
+for exactly three things: a non-`HS256` algorithm, an empty keyring or
+an `active_key_id` naming no entry, and a keyring secret under 32
+octets. The Configuration Map additionally makes `issuer` and
+`audience` non-empty and `leeway_seconds` non-negative "validated at
+construction by JWT", and names no error type for them.
+
+**Choice.** The three keyring/algorithm rules throw
+`SIGNING_KEY_INVALID`; `issuer`, `audience`, `leeway_seconds` and the
+`clock` / `random` bindings throw `INVALID_ARGUMENT`, each naming the
+key in `msg`.
+
+**Why.** `SIGNING_KEY_INVALID` is a statement about signing material,
+and an empty issuer is not signing material. `INVALID_ARGUMENT` is the
+type the Eager Construction Validation case already uses for every
+other misconfigured scalar and every unbound port, so this keeps one
+rule across all five services.
+
+### `issue`'s rejection order, and the two arguments the doc types but does not error
+
+**Context.** `issue`'s step 0 is the GRANTS presence check, explicitly
+"before anything else happens". The doc also types `subject` as
+"non-empty" and `ttl_seconds` as "a positive integer" without naming an
+error for either, and gives `TOKEN_SCOPE_INVALID` for a bad scope and
+`INVALID_ARGUMENT` for a reserved name in `extra_claims`.
+
+**Choice.** The order is: GRANTS presence → `subject` non-empty →
+`scope` → `ttl_seconds` positive → `extra_claims` reserved names. The
+two untyped rules throw `INVALID_ARGUMENT`.
+
+**Why.** Step 0's "before anything else" is normative and is the only
+ordering the doc fixes; the rest are independent and no conformance
+case distinguishes them. `INVALID_ARGUMENT` is what the doc calls every
+other caller error about the arguments to this method.
+
+### `rotateRefreshToken`'s `previous` is the spent record, assembled without a re-read
+
+**Context.** Step 6 returns "the spent record". The record was read at
+step 1, before revocation; steps 4 and 5 then mint the successor and
+revoke the presented token.
+
+**Choice.** `previous` is the step-1 record with `revoked_at` and
+`replaced_by_id` set to the values step 5 just wrote — assembled in
+memory, not re-read from storage.
+
+**Why.** "Spent" describes the record's state after step 5, so
+returning the step-1 copy unchanged would hand back a record the caller
+could mistake for live. Re-reading it would add a `findById` to the
+happy path that no case asks for and that the provenance-counting cases
+elsewhere in the suite are hostile to. The same reasoning governs
+`issueRefreshToken` and `issueOneTimeToken`, which build the full
+Data-Shapes record locally and fill `id` from `insert`'s return rather
+than reading the row back.
+
+### `Util\CTGPasswordHasher` takes `random`, plus optional `algo` and `options`
+
+**Context.** The spec gap recorded under "## Tests" — the Class
+Inventory declares `Consumes: random (RandomSource), algo?, options?`
+in its constructor comment but the Configuration Map never states the
+keys, and the suite assumes `init(['random' => …])`.
+
+**Choice.** Implemented exactly as the Class Inventory comment reads:
+`random` is required (`INVALID_ARGUMENT` naming it when absent), `algo`
+defaults to `PASSWORD_ARGON2ID` where the constant is defined and
+`PASSWORD_BCRYPT` otherwise, and `options` defaults to `[]`. Both are
+resolved once and reused, and the dummy is computed once from
+`bin2hex($random->bytes(32))`.
+
+**Why.** It is the only reading that satisfies both the Engine Bindings
+paragraph (a bound `RandomSource`, a once-computed dummy, one resolved
+algorithm) and the suite's construction shape. **Still open for the
+spec owner:** whether the two optional keys belong in the Configuration
+Map at all.
+
+### `CTGBase32Codec` and `CTGSodiumSecretCipher` failures are `INVALID_ARGUMENT`
+
+**Context.** The spec says `decode` "throws `INVALID_ARGUMENT` on a
+character outside `ALPHABET`" but names no type for the cipher's
+"`false` → throw".
+
+**Choice.** `INVALID_ARGUMENT` for a decrypt authentication failure, for
+a ciphertext too short to carry a nonce, and for a key that is not 32
+raw octets.
+
+**Why.** The operation layer is required to treat a decrypt failure as
+an internal error and never as an invalid code, which it does by not
+catching it — so the type only has to be *a* typed userbase error
+rather than a native one, and `INVALID_ARGUMENT` is the type this
+library uses for every other malformed input. No conformance case
+observes it: `CTGIdentityCipher` is what every case binds.
+
+### The `Util` constructors that consume nothing still take `array $config`
+
+`CTGSystemClock` and `CTGSystemRandom` declare
+`__construct(array $config = [])` and ignore it, matching
+`CTGBase32Codec`, whose spec text says the argument "exists so the class
+is constructed like every other Util citizen". Uniform construction is
+what lets a caller build the whole Util set from one loop.
+
+### `resolveGrants` reads a role's definition twice, deliberately
+
+The partition in step 2 needs each name's `scoped` flag and
+`resolvePermissions` in steps 3 and 4 needs its permission list, so a
+stored name reaches `roles.findByName` twice. The spec authorizes this
+outright ("a conforming implementation may resolve each name once and
+reuse the record, and must not treat a second read as a behavioral
+difference"), and no case counts role reads. Left as two reads because
+caching them would put a second code path between the partition and the
+resolver for no observable gain.
+
+### `mayDelegateRole`'s unresolvable-name branch calls `mayGrant` with the empty list
+
+The three-way table in the spec says the `null` branch passes `false` as
+the form. Implemented as `mayGrant($actor, [], false)` rather than a
+bare `return true`, so the branch stays a call into the one predicate
+that decides delegation, exactly as the spec argues ("it still has to be
+*a* value, and passing the global form keeps the branch from being a
+place where a later edit could quietly widen something").
+
+### `staging/Makefile`'s test timeout raised from 300 to 900
+
+The full suite spends ~295s of container time, which sat one truncation
+away from `timeout 300` killing the run mid-file. Raised to 900 in the
+gitignored local `staging/Makefile`, as batch 1's brief permits.
+
+### Batch 1's target files, and what is still red in them
+
+Every pipeline in the batch-1 target files is green except eleven that
+reach `CTGAuthOps` or `CTGAdminOps`, which are batch 2:
+
+| File | Green | Red | Red pipelines |
+|------|-------|-----|---------------|
+| `CTGEagerConstructionTest` | 18 | 7 | the seven "Auth flows with …" pipelines |
+| `CTGReservedRolesTest` | 5 | 3 | the six-refusal pair (`CTGAdminOps`) and the fresh-deployment flow (`CTGAuthOps`) |
+| `CTGScopedResolutionTest` | 10 | 1 | the closing case, stated about a token and reached through `login` |
+
+`CTGPasswordHasherContractTest`, `CTGJWTIssueTest`, `CTGJWTVerifyTest`,
+`CTGTOTPVectorsTest`, `CTGTOTPWindowTest`, `CTGTOTPEnrollmentTest`,
+`CTGRecoveryCodesTest`, `CTGRefreshTokenLifecycleTest`,
+`CTGOneTimeTokensTest`, `CTGSingleUseJTITest`,
+`CTGPermissionResolutionTest` and `CTGPermissionPredicatesTest` are
+fully green.
+
+**No test in this batch is believed to be wrong.** The one place a test
+and the spec's letter disagreed — the empty signature segment — is the
+first entry above, and the design doc settles it in the test's favour.
