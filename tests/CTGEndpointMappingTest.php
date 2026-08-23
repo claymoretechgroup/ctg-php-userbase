@@ -19,6 +19,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/CTGUserbaseFixture.php';
 require_once __DIR__ . '/CTGUserbaseTestServer.php';
 
+use CTG\APIServer\CTGServerError;
 use CTG\Test\CTGTest;
 use CTG\Test\CTGTestState;
 use CTG\Test\Predicates\CTGTestPredicates;
@@ -40,6 +41,18 @@ $emMap = static fn(string $type, ?bool $expose = null, ?array $data = null): arr
 
 // The six statuses the mapping table uses
 $emStatuses = [401, 403, 404, 409, 422, 500];
+
+// :: STRING, ?ARRAY, ?ARRAY -> MIXED
+// One error through failure(), returning whatever it threw — or the
+// SENTINEL string when it returned instead, which is itself a failure
+$emThrow = static function (string $type, ?array $headers = null, ?array $data = null) use ($emHTTP): mixed {
+    try {
+        $emHTTP(true)->failure(new CTGUserbaseError($type, null, $data), $headers ?? []);
+    } catch (CTGServerError $thrown) {
+        return $thrown;
+    }
+    return 'RETURNED INSTEAD OF THROWING';
+};
 
 
 // ═══════════════════════════════════════════════════════════════
@@ -260,6 +273,83 @@ $pipelines[] = CTGTest::init('toHttpError on every error type in the error table
             sort($expected);
             return $strings === $expected;
         }, CTGTestPredicates::isTrue())
+    ;
+
+// ═══════════════════════════════════════════════════════════════
+// FAILURE() HAS ONE SHAPE — IT THROWS
+// ═══════════════════════════════════════════════════════════════
+
+$pipelines[] = CTGTest::init('The userbase 401 family leaves failure() as a thrown CTGServerError carrying api-server 2.1\'s STRING result form — status 401, the message as the whole result, and no type or details on the wire')
+    ->stage('throw one of the thirteen authentication types through failure()', fn(CTGTestState $state) => $emThrow('REFRESH_TOKEN_UNKNOWN'))
+    ->assert('failure() threw rather than returning', fn(CTGTestState $state) => $state->getSubject(), CTGTestPredicates::isInstanceOf(CTGServerError::class))
+    ->assert('under status 401', fn(CTGTestState $state) => $state->getSubject()->httpStatus, CTGTestPredicates::equals(401))
+    ->assert('carrying the STRING result form', fn(CTGTestState $state) => $state->getSubject()->isStringResult(), CTGTestPredicates::isTrue())
+    ->assert('whose result IS the message', fn(CTGTestState $state) => $state->getSubject()->toResult(true), CTGTestPredicates::equals('Authorization token required'))
+    ->assert('and the exposure flag cannot change it — there is no map to add a key to', fn(CTGTestState $state) => $state->getSubject()->toResult(false), CTGTestPredicates::equals('Authorization token required'))
+    ->assert('the result is a STRING, not a map', fn(CTGTestState $state) => $state->getSubject()->toResult(true), CTGTestPredicates::isType('string'))
+    ->assert('the wire type is the factory\'s UNAUTHENTICATED, which the envelope never shows', fn(CTGTestState $state) => $state->getSubject()->type, CTGTestPredicates::equals('UNAUTHENTICATED'))
+    ->assert('and it carries no details', fn(CTGTestState $state) => $state->getSubject()->details, CTGTestPredicates::isNull())
+    ;
+
+$pipelines[] = CTGTest::init('All thirteen authentication types throw the STRING form and nothing else does — the shape rule is the mapping\'s, asserted at the emission boundary')
+    ->stage('throw every mapped type through failure()', function (CTGTestState $state) use ($emThrow) {
+            $thrown = [];
+            foreach (array_merge(
+                \CTG\Userbase\Endpoints\CTGUserbaseHTTP::AUTH_TYPES,
+                array_keys(\CTG\Userbase\Endpoints\CTGUserbaseHTTP::MAPPING)
+            ) as $type) {
+                $thrown[$type] = $emThrow($type);
+            }
+            return $thrown;
+        })
+    ->assert('every one of them threw', function (CTGTestState $state) {
+            foreach ($state->getSubject() as $one) {
+                if (!($one instanceof CTGServerError)) {
+                    return false;
+                }
+            }
+            return true;
+        }, CTGTestPredicates::isTrue())
+    ->assert('and the STRING form is carried by exactly the thirteen authentication types', function (CTGTestState $state) {
+            $strings = [];
+            foreach ($state->getSubject() as $type => $one) {
+                if ($one->isStringResult()) {
+                    $strings[] = $type;
+                }
+            }
+            sort($strings);
+            $expected = \CTG\Userbase\Endpoints\CTGUserbaseHTTP::AUTH_TYPES;
+            sort($expected);
+            return $strings === $expected;
+        }, CTGTestPredicates::isTrue())
+    ->assert('every STRING-form error is a 401, and every map-form one is not', function (CTGTestState $state) {
+            foreach ($state->getSubject() as $one) {
+                if ($one->isStringResult() !== ($one->httpStatus === 401)) {
+                    return false;
+                }
+            }
+            return true;
+        }, CTGTestPredicates::isTrue())
+    ;
+
+$pipelines[] = CTGTest::init('A map-shaped failure still throws the map form — the rebind changed which shapes are thrown, not what either one says')
+    ->stage('throw a GROUP_NOT_FOUND carrying data through failure()', fn(CTGTestState $state) => $emThrow('GROUP_NOT_FOUND', null, ['group' => 'editors']))
+    ->assert('it threw', fn(CTGTestState $state) => $state->getSubject(), CTGTestPredicates::isInstanceOf(CTGServerError::class))
+    ->assert('under status 404', fn(CTGTestState $state) => $state->getSubject()->httpStatus, CTGTestPredicates::equals(404))
+    ->assert('and it does NOT carry the STRING form', fn(CTGTestState $state) => $state->getSubject()->isStringResult(), CTGTestPredicates::isFalse())
+    ->assert('its result is the type/message map', fn(CTGTestState $state) => $state->getSubject()->toResult(false), CTGTestPredicates::equals(['type' => 'GROUP_NOT_FOUND', 'message' => 'Resource not found']))
+    ->assert('with details present only when exposed', fn(CTGTestState $state) => $state->getSubject()->toResult(true), CTGTestPredicates::equals(['type' => 'GROUP_NOT_FOUND', 'message' => 'Resource not found', 'details' => ['group' => 'editors']]))
+    ;
+
+$pipelines[] = CTGTest::init('The clearing Set-Cookie on a reuse-detected refresh rides the thrown error\'s header map — the STRING form carries headers in the position every other factory gives to details')
+    ->stage('throw REFRESH_TOKEN_REUSED with the clearing directive', fn(CTGTestState $state) => $emThrow(
+        'REFRESH_TOKEN_REUSED',
+        ['Set-Cookie' => \CTG\Userbase\Endpoints\CTGUserbaseCookie::clearRefreshCookie()]
+    ))
+    ->assert('it threw', fn(CTGTestState $state) => $state->getSubject(), CTGTestPredicates::isInstanceOf(CTGServerError::class))
+    ->assert('carrying the STRING form', fn(CTGTestState $state) => $state->getSubject()->isStringResult(), CTGTestPredicates::isTrue())
+    ->assert('and the clearing directive is on the error, byte for byte', fn(CTGTestState $state) => $state->getSubject()->headers()['Set-Cookie'] ?? null, CTGTestPredicates::equals(\CTG\Userbase\Endpoints\CTGUserbaseCookie::clearRefreshCookie()))
+    ->assert('and nothing else was added to the header map', fn(CTGTestState $state) => array_keys($state->getSubject()->headers()), CTGTestPredicates::equals(['Set-Cookie']))
     ;
 
 return $pipelines;
