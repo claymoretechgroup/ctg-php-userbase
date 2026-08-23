@@ -19,6 +19,16 @@ class CTGMySQLRefreshTokenStorage implements Interfaces\RefreshTokenStorage {
         'parent_id', 'user_agent', 'ip', 'created_at', 'last_used_at',
     ];
 
+    // The column widths of the two device values, from schema/mysql.sql
+    // NOTE: Both arrive from request headers a client controls with no length bound of their own. Under
+    //       STRICT_TRANS_TABLES — the MySQL 8.0 default — an over-long value is error 1406, which surfaces as
+    //       a CTGDBError and therefore a 500, so a User-Agent longer than 512 octets would make /auth/login,
+    //       /auth/mfa/verify and /auth/refresh unusable for the caller sending it. They are DEVICE TELEMETRY,
+    //       "opaque — never parsed, resolved or geolocated", so bounding them to the column is lossless in the
+    //       only sense this library cares about: the novelty comparison stays exact for every value that fits
+    public const USER_AGENT_MAX = 512;
+    public const IP_MAX         = 45;
+
     /* Instance Properties */
     private CTGDB $_db;
     private Interfaces\RandomSource $_random;
@@ -183,11 +193,13 @@ class CTGMySQLRefreshTokenStorage implements Interfaces\RefreshTokenStorage {
     }
 
     // :: STRING, MIXED -> MIXED
-    // The bound value for one column: an INT for the timestamps, the value itself otherwise
+    // The bound value for one column: an INT for the timestamps, the two device values bounded to their column, the value itself otherwise
     private function _columnValue(string $column, mixed $value): mixed {
         return match ($column) {
             'expires_at', 'created_at' => (int) $value,
             'revoked_at', 'last_used_at' => $value === null ? null : (int) $value,
+            'user_agent' => $value === null ? null : mb_strcut((string) $value, 0, self::USER_AGENT_MAX),
+            'ip'         => $value === null ? null : mb_strcut((string) $value, 0, self::IP_MAX),
             default => $value,
         };
     }
