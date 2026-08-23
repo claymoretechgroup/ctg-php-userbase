@@ -2664,3 +2664,10 @@ values supplied through a temporary `SetEnv` conf (removed afterwards):
 Two wiring corrections came out of that pass, both in `bootstrap.php` and
 neither in the library: `CTGSodiumSecretCipher` takes `random` as well as
 `key`, and `CTGDBConn`'s user field is `username`, not `user`.
+
+## Arbitration (orchestrator, end of batch 4) — three pipelines LEFT RED on purpose
+
+Suite: 788/791, 0 errored, 0 aborted. The three reds are design questions for the user, not test defects; no assertion was weakened.
+
+1. **`CTGEndpointMappingTest` — SESSION_NOT_OWNED byte-identical to SESSION_NOT_FOUND** and **GROUP_NOT_FOUND byte-identical to USER_NOT_FOUND.** The design doc's Missing-Target Rule ("not permitted, never not there"; "choose the status constant across everything the caller may not see") exists to make the two cases indistinguishable to a client. api-server 2.0's open type set puts the userbase's own `type` on the wire, so the envelopes differ by type — an existence oracle through the `type` field that the status choice was meant to close. OPTIONS: (a) the wire type for the "may-not-see" family is the not-found type (SESSION_NOT_OWNED → reported as SESSION_NOT_FOUND; scoped-holder 403s likewise collapse) — doc + spec amendment, `toHTTPError` maps; (b) accept the leak and rewrite the two pipelines to compare status/message/details only. Orchestrator's recommendation: (a) — the type field is the whole channel the rule was guarding. NOT applied; user to rule.
+2. **`CTGEndpointPasswordTest` — "/me/password … the caller's session still refreshes afterwards".** `changePassword` spares `current_refresh_token`, but the refresh cookie is `Path=/auth/refresh`, so `/me/password` can never receive it; no endpoint supplies `current_refresh_token` (see batch-4 implementation entry). The doc's expectation is unsatisfiable under its own cookie-path rule. OPTIONS: (a) identify the caller's session from the access token (`jti` → refresh chain) in `changePassword` — doc + spec amendment; (b) widen the cookie path (rejected on CSRF-surface grounds by the doc); (c) drop the expectation. Orchestrator's recommendation: (a). NOT applied; user to rule.
