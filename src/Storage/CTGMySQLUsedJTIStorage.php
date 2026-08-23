@@ -58,9 +58,14 @@ class CTGMySQLUsedJTIStorage implements Interfaces\UsedJTIStorage {
         );
     }
 
-    // :: STRING, INT -> VOID
-    public function markConsumed(string $jti, int $at): void {
-        $this->_db->execute('UPDATE used_jtis SET consumed_at = ? WHERE jti = ?', [$at, $jti]);
+    // :: STRING, INT -> INT
+    public function markConsumed(string $jti, int $at): int {
+        // The `consumed_at IS NULL` predicate is the whole of the guarantee: one MFA challenge
+        // yields one session because exactly one caller can be the one that changes this row.
+        return $this->_db->execute(
+            'UPDATE used_jtis SET consumed_at = ? WHERE jti = ? AND consumed_at IS NULL',
+            [$at, $jti]
+        );
     }
 
     // :: STRING -> INT

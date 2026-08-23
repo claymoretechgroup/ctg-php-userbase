@@ -348,6 +348,10 @@ class CTGAuthOps {
             throw $error;
         }
 
+        // The claim runs BEFORE the session is started, and it is the conditional write's row count — not the
+        // ledger read above — that decides whether this call may proceed. Two calls presenting the same valid
+        // challenge and the same correct second factor therefore produce exactly one session; the second is
+        // MFA_TOKEN_CONSUMED, with no session, no refresh chain and no access token behind it.
         $this->_tokens->claimJTI((string) $claims['jti'], 'mfa_pending', (string) $claims['sub'], (int) $claims['exp']);
         $this->_loginAttempts->record((string) $claims['sub'], $input['ip'] ?? null, true, $this->_clock->now());
 

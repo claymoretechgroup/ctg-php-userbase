@@ -19,6 +19,7 @@ class CTGMemoryOneTimeTokenStorage implements OneTimeTokenStorage {
     private int $_sequence = 0;
     private array $_calls = [];
     private array $_throwOn = [];
+    private bool $_forceUnchanged = false;
 
     // CONSTRUCTOR :: {records?:[ARRAY]} -> $this
     public function __construct(array $config = []) {
@@ -57,13 +58,19 @@ class CTGMemoryOneTimeTokenStorage implements OneTimeTokenStorage {
         return null;
     }
 
-    // :: STRING, INT -> VOID
-    public function markUsed(string $id, int $at): void {
+    // :: STRING, INT -> INT
+    // CONDITIONAL WRITE — 1 only when this call finds the record unspent and changes it, 0 on every later call and for an unknown id
+    // NOTE: The used_at the first caller wrote is never overwritten; a loser of the race changes nothing at all
+    public function markUsed(string $id, int $at): int {
         $this->_record('markUsed');
-        if (!isset($this->_records[$id])) {
-            return;
+        if ($this->_forceUnchanged) {
+            return 0;
+        }
+        if (!isset($this->_records[$id]) || $this->_records[$id]['used_at'] !== null) {
+            return 0;
         }
         $this->_records[$id]['used_at'] = $at;
+        return 1;
     }
 
     // :: STRING, STRING, INT -> INT
@@ -89,6 +96,14 @@ class CTGMemoryOneTimeTokenStorage implements OneTimeTokenStorage {
     // :: STRING -> $this
     public function throwOn(string $method): static {
         $this->_throwOn[$method] = true;
+        return $this;
+    }
+
+    // :: ?BOOL -> $this
+    // Forces markUsed() to change nothing and report 0 while findByHash() still shows the record unspent
+    // NOTE: That arranged disagreement between the read and the write is the only way a single-process run can exercise the race the conditional write exists to close
+    public function forceUnchanged(bool $on = true): static {
+        $this->_forceUnchanged = $on;
         return $this;
     }
 

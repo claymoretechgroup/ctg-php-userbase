@@ -202,14 +202,23 @@ class CTGTokenLifecycle {
 
     // :: STRING, STRING -> ARRAY
     // NOTE: Consumption is unconditional once the token validates — a flow that fails afterwards does not resurrect it
+    // NOTE: The WRITE is the arbiter, not the read. The resolve decides WHICH error to report — unknown, wrong purpose, expired, already used —
+    //       and the row count decides whether THIS caller is the one that spent the token. A caller whose resolve saw the token live and whose
+    //       write changed nothing lost a race, and reports the already-used error on the strength of the write alone; there is no third error
+    //       type for "lost a race", because what the client can observe is the same in both cases.
     public function consumeOneTimeToken(string $token, string $purpose): array {
-        $record = $this->resolveOneTimeToken($token, $purpose);
-        $this->_oneTimeTokens->markUsed((string) $record['id'], $this->_clock->now());
+        $record  = $this->resolveOneTimeToken($token, $purpose);
+        $changed = $this->_oneTimeTokens->markUsed((string) $record['id'], $this->_clock->now());
+        if ($changed === 0) {
+            throw new CTGUserbaseError($purpose === 'password_reset' ? 'RESET_TOKEN_USED' : 'VERIFICATION_TOKEN_INVALID');
+        }
         return $record;
     }
 
     // :: STRING, STRING, STRING, INT -> VOID
     // NOTE: A JTI may be claimed exactly once; a second claim is MFA_TOKEN_CONSUMED
+    // NOTE: The WRITE is the arbiter, not the read. The read exists to distinguish an already-claimed identifier early; the row count is what
+    //       decides the outcome, so the insert-then-consume sequence is atomic against concurrent claims by construction rather than by convention
     public function claimJTI(string $jti, string $purpose, string $userId, int $expiresAt): void {
         $record = $this->_usedJTIs->find($jti);
         if ($record !== null && $record['consumed_at'] !== null) {
@@ -225,7 +234,10 @@ class CTGTokenLifecycle {
                 'expires_at'    => $expiresAt,
             ]);
         }
-        $this->_usedJTIs->markConsumed($jti, $this->_clock->now());
+        $changed = $this->_usedJTIs->markConsumed($jti, $this->_clock->now());
+        if ($changed === 0) {
+            throw new CTGUserbaseError('MFA_TOKEN_CONSUMED');
+        }
     }
 
     // :: STRING, STRING, STRING, INT -> INT

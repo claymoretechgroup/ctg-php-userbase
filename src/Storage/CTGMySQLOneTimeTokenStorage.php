@@ -73,9 +73,15 @@ class CTGMySQLOneTimeTokenStorage implements Interfaces\OneTimeTokenStorage {
         return $rows === [] ? null : $this->_shape($rows[0]);
     }
 
-    // :: STRING, INT -> VOID
-    public function markUsed(string $id, int $at): void {
-        $this->_db->execute('UPDATE one_time_tokens SET used_at = ? WHERE id = ?', [$at, $id]);
+    // :: STRING, INT -> INT
+    public function markUsed(string $id, int $at): int {
+        // The `used_at IS NULL` predicate is what makes single-use TRUE rather than merely likely:
+        // the test and the write are one statement, so two callers presenting the same token cannot
+        // both observe it unspent and both proceed. The row count is the arbiter, not the read.
+        return $this->_db->execute(
+            'UPDATE one_time_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL',
+            [$at, $id]
+        );
     }
 
     // :: STRING, STRING, INT -> INT

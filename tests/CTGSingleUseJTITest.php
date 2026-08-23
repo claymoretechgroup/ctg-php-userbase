@@ -201,17 +201,19 @@ $pipelines[] = CTGTest::init('The same arrangement reached through verifyMFA wit
                 'ip' => '1.1.1.1', 'user_agent' => 'UA',
             ]);
             $world['used_jtis']->forceUnchanged();
-            $world['result'] = Fixture::result(fn() => $world['auth']->verifyMFA([
-                'mfa_token' => $world['login']['mfa_token'], 'code' => Fixture::codeAt(),
-                'ip' => '1.1.1.1', 'user_agent' => 'UA',
-            ]));
-            $world['type'] = Fixture::type(fn() => $world['auth']->verifyMFA([
-                'mfa_token' => $world['login']['mfa_token'], 'code' => Fixture::codeAt(),
-                'ip' => '1.1.1.1', 'user_agent' => 'UA',
-            ]));
+            // ONE submission: a second would be rejected TOTP_CODE_REPLAYED,
+            // because the first already advanced totp_last_step. The single
+            // call is what the case is about anyway.
+            $world['result'] = null;
+            $world['error']  = Fixture::error(function () use (&$world) {
+                $world['result'] = $world['auth']->verifyMFA([
+                    'mfa_token' => $world['login']['mfa_token'], 'code' => Fixture::codeAt(),
+                    'ip' => '1.1.1.1', 'user_agent' => 'UA',
+                ]);
+            });
             return $world;
         })
-    ->assert('rejected as MFA_TOKEN_CONSUMED', fn(CTGTestState $state) => $state->getSubject()['type'], CTGTestPredicates::equals('MFA_TOKEN_CONSUMED'))
+    ->assert('rejected as MFA_TOKEN_CONSUMED', fn(CTGTestState $state) => $state->getSubject()['error']?->type, CTGTestPredicates::equals('MFA_TOKEN_CONSUMED'))
     ->assert('nothing was returned to the caller', fn(CTGTestState $state) => $state->getSubject()['result'], CTGTestPredicates::isNull())
     ->assert('no refresh token was written', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->calls('insert'), CTGTestPredicates::equals(0))
     ->assert('and no session is active for the user', fn(CTGTestState $state) => $state->getSubject()['refresh_tokens']->listActiveByUser('u1', Fixture::NOW), CTGTestPredicates::equals([]))

@@ -18,6 +18,7 @@ class CTGMemoryUsedJTIStorage implements UsedJTIStorage {
     private array $_records = [];   // jti => record
     private array $_calls = [];
     private array $_throwOn = [];
+    private bool $_forceUnchanged = false;
 
     // CONSTRUCTOR :: {records?:[ARRAY]} -> $this
     public function __construct(array $config = []) {
@@ -46,13 +47,19 @@ class CTGMemoryUsedJTIStorage implements UsedJTIStorage {
         $this->_records[(string) $stored['jti']] = $stored;
     }
 
-    // :: STRING, INT -> VOID
-    public function markConsumed(string $jti, int $at): void {
+    // :: STRING, INT -> INT
+    // CONDITIONAL WRITE — 1 only when this call finds the identifier unclaimed and changes it, 0 on every later call and for an unknown jti
+    // NOTE: The consumed_at the first caller wrote is never overwritten
+    public function markConsumed(string $jti, int $at): int {
         $this->_record('markConsumed');
-        if (!isset($this->_records[$jti])) {
-            return;
+        if ($this->_forceUnchanged) {
+            return 0;
+        }
+        if (!isset($this->_records[$jti]) || $this->_records[$jti]['consumed_at'] !== null) {
+            return 0;
         }
         $this->_records[$jti]['consumed_at'] = $at;
+        return 1;
     }
 
     // :: STRING -> INT
@@ -73,6 +80,13 @@ class CTGMemoryUsedJTIStorage implements UsedJTIStorage {
     // :: STRING -> $this
     public function throwOn(string $method): static {
         $this->_throwOn[$method] = true;
+        return $this;
+    }
+
+    // :: ?BOOL -> $this
+    // Forces markConsumed() to change nothing and report 0 while find() still shows consumed_at null — the same arranged disagreement
+    public function forceUnchanged(bool $on = true): static {
+        $this->_forceUnchanged = $on;
         return $this;
     }
 
