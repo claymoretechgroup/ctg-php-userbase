@@ -57,7 +57,9 @@ $filesFailed = 0;
 $aborted = 0;
 
 // Sort the glob so output order is deterministic across environments.
-$files = glob(__DIR__ . '/*Test.php') ?: [];
+$files = ($argv[1] ?? null) !== null
+    ? array_values(array_filter(glob(__DIR__ . '/*Test.php') ?: [], static fn(string $one): bool => str_contains(basename($one), $argv[1])))
+    : (glob(__DIR__ . '/*Test.php') ?: []);
 sort($files);
 
 foreach ($files as $file) {

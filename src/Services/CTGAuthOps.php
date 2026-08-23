@@ -183,6 +183,7 @@ class CTGAuthOps {
 
     // :: {email:STRING, password:STRING, name?:?STRING, ip:?STRING} -> {status:STRING}
     // NOTE: All four branches — fresh, pending resend, active collision, locked collision — return the identical value, and none of them overwrites an existing credential
+    // NOTE: hash() runs exactly once on every branch — the fresh branch stores what it hashed, the other three discard it. Release Gate 4 audits this by counting invocations, never by timing.
     public function register(array $input): array {
         $this->_rejectGroupIds($input);
 
@@ -193,6 +194,13 @@ class CTGAuthOps {
         $existing = $this->_users->findByEmail($email);
 
         if ($existing !== null) {
+            // Hash and discard. No branch of this operation may skip the
+            // KDF: a branch that answered without it would be measurably
+            // faster, and the difference is an account-existence oracle on
+            // an unauthenticated endpoint. The result is thrown away —
+            // neither collision branch ever writes a credential.
+            $this->_hasher->hash((string) $input['password']);
+
             if ($existing['status'] === 'pending') {
                 $this->_oneTimeTokens->invalidateAllForUser((string) $existing['id'], 'email_verify', $now);
                 $this->_sendVerification((string) $existing['id'], $email);
