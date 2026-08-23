@@ -2999,3 +2999,7 @@ authority over everything. Worth a clause.
    accept the 500.
 5. **The three pre-existing reds** — unchanged and still open, exactly as the
    previous Arbitration entry states them.
+
+## User rulings (2026-08-23)
+
+1. **register timing oracle → (a) CLOSE.** Collision branches (existing active, pending re-register) call `hasher.hash($password)` and discard the result, so every branch performs the same KDF work. Doc: parity sentence under Registration ("register performs the same hashing work on every branch") + conformance case (collision branch → `hash()` called exactly once). Spec: mirror.
