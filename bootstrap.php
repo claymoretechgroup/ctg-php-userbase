@@ -80,14 +80,36 @@ $base32 = new CTGBase32Codec();
 // is the application's, and this library renders no message bodies. The
 // default records every dispatch through the SAPI error log so that a
 // fresh deployment is complete rather than half-wired.
+//
+// WARNING: this default DELIVERS NOTHING. A deployment that leaves it in
+// place has a working reset flow that no user can complete, because the
+// token never reaches an inbox. Replace it before serving real traffic.
+//
+// It logs the event, the recipient and the payload's KEYS — never the
+// payload's values. Release Gate 2 is "no plaintext refresh token, reset
+// token, recovery code, or TOTP secret is written to any log", and the
+// four token-bearing events (EMAIL_VERIFICATION, PASSWORD_RESET_LINK,
+// EMAIL_CHANGE_VERIFY, EMAIL_CHANGE_NOTICE) carry a single-use credential
+// in `token` / `revert_token`. A log line is not the "one result object
+// specified for it", and log files outlive the thirty-minute window a
+// reset token is good for, so the values are redacted rather than
+// serialized. A real Mailer receives the whole payload, which is what the
+// gate's carve-out is for.
 $mailer = new class implements Interfaces\Mailer {
+    // The payload keys whose VALUE is a single-use credential
+    private const SECRET_KEYS = ['token', 'revert_token', 'secret', 'recovery_codes'];
+
     // :: STRING, STRING, ARRAY<STRING,MIXED> -> VOID
     public function send(string $event, string $recipient, array $data): void {
+        $safe = [];
+        foreach ($data as $key => $value) {
+            $safe[$key] = in_array((string) $key, self::SECRET_KEYS, true) ? '[redacted]' : $value;
+        }
         error_log(sprintf(
             'ctg-php-userbase mail %s -> %s %s',
             $event,
             $recipient,
-            (string) json_encode($data)
+            (string) json_encode($safe)
         ));
     }
 };
@@ -102,7 +124,7 @@ $db = CTGDB::init([
 ]);
 
 $roles       = CTGMySQLRoleStorage::init(['db' => $db, 'random' => $random]);
-$groups      = CTGMySQLGroupStorage::init(['db' => $db, 'random' => $random]);
+$groups      = CTGMySQLGroupStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]);
 $permissions = CTGMySQLPermissionStorage::init(['db' => $db, 'random' => $random]);
 
 /* The one configuration map both operation classes consume */
@@ -123,13 +145,13 @@ $config = [
     'cipher'          => $cipher,
     'base32'          => $base32,
     'mailer'          => $mailer,
-    'users'           => CTGMySQLUserStorage::init(['db' => $db, 'random' => $random]),
+    'users'           => CTGMySQLUserStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]),
     'roles'           => $roles,
     'groups'          => $groups,
     'permissions'     => $permissions,
     'refresh_tokens'  => CTGMySQLRefreshTokenStorage::init(['db' => $db, 'random' => $random]),
     'one_time_tokens' => CTGMySQLOneTimeTokenStorage::init(['db' => $db, 'random' => $random]),
-    'recovery_codes'  => CTGMySQLRecoveryCodeStorage::init(['db' => $db, 'random' => $random]),
+    'recovery_codes'  => CTGMySQLRecoveryCodeStorage::init(['db' => $db, 'random' => $random, 'clock' => $clock]),
     'login_attempts'  => CTGMySQLLoginAttemptStorage::init(['db' => $db, 'random' => $random]),
     'used_jtis'       => CTGMySQLUsedJTIStorage::init(['db' => $db, 'random' => $random]),
 ];
@@ -183,9 +205,24 @@ $http = CTGUserbaseHTTP::init([
 // The two values this library does not own. The CORS policy is the
 // deployment's: this document fixes no origin values and no CORS
 // mechanism, and CTGAPIServer requires a policy.
+$origins = array_values(array_filter(array_map('trim', explode(',', $env('USERBASE_CORS_ORIGINS')))));
+
+// CTGCORSPolicy refuses the wildcard combined with credentials, but its guard tests
+// `$origins === '*'` — the STRING form. A one-element LIST carrying '*' slips past it and
+// then matches no real Origin at all, so the policy silently allows nothing and every
+// browser call fails with no error naming the cause. The refresh cookie makes credentials
+// non-negotiable here, so the wildcard is refused outright, loudly, at wiring time.
+if (in_array('*', $origins, true)) {
+    throw new \RuntimeException(
+        'ctg-php-userbase: USERBASE_CORS_ORIGINS cannot be "*" — this API sends credentials '
+        . '(the refresh cookie), and a wildcard origin cannot be combined with them. '
+        . 'List the exact origins, comma-separated.'
+    );
+}
+
 $deployment = [
     'cors' => \CTG\APIServer\CTGCORSPolicy::init()
-        ->origins(array_map('trim', explode(',', $env('USERBASE_CORS_ORIGINS'))))
+        ->origins($origins)
         ->methods(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
         ->headers(['Content-Type', 'Authorization'])
         ->credentials(true)
