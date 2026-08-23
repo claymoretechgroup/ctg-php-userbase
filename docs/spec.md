@@ -1445,8 +1445,14 @@ ctg-php-userbase/
 │   │                     CTGBase32Codec)
 │   ├── Storage/         (9 CTGMySQL*Storage)
 │   ├── Endpoints/       (CTGUserbaseCookie, CTGUserbaseHTTP,
-│   │                     CTGUserbaseValidators, and the 28 all-static
-│   │                     per-URL producer classes)
+│   │                     CTGUserbaseValidators at the root; the 28
+│   │                     all-static per-URL producer classes in
+│   │                     lowercase route folders mirroring public/ —
+│   │                     auth/, auth/mfa/, mfa/, password/, me/,
+│   │                     me/email/, admin/, admin/group/ — loaded via
+│   │                     a composer classmap entry so folder names
+│   │                     match URL segments while the namespace stays
+│   │                     flat CTG\Userbase\Endpoints)
 │   └── Testing/         (15 doubles + CTGFixedGrants)
 ├── schema/
 │   └── mysql.sql
@@ -3523,7 +3529,12 @@ values, then builds one `CTGAPIServer`, composes that path's producers,
 and runs.
 
 **Forty-one producer methods across twenty-eight classes in
-`src/Endpoints/`** — one method per table row, named for its HTTP verb,
+`src/Endpoints/`**, filed in lowercase route folders that mirror
+`public/` one-to-one (`src/Endpoints/auth/mfa/` ↔ `public/auth/mfa/`;
+class names unchanged — the folder is organizational, carried by a
+composer `classmap` entry rather than PSR-4, so a new endpoint file
+needs a `composer dump-autoload`) — one method per table row, named for
+its HTTP verb,
 each returning a `CTGEndpoint` that declares its own parameters and binds
 that one verb. `compose()` merges them. This is what makes a path with
 three methods three independent declarations rather than one endpoint
@@ -3692,7 +3703,7 @@ CTGAPIServer::init($http->buildServerConfig($deployment))
     ->run();
 ```
 
-**The producer.** `src/Endpoints/CTGUserbaseAuthLogin.php`:
+**The producer.** `src/Endpoints/auth/CTGUserbaseAuthLogin.php`:
 
 ```php
 <?php

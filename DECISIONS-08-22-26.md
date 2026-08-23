@@ -3573,3 +3573,7 @@ unaffected — it was re-run afterwards and is green — but a fresh
 **834/834 pipelines, 3464 results, 0 failed, 0 errored, 0 aborted,
 70/70 files**, via `cd staging && make test` — the 830 that existed
 before the rebind, all passing unchanged, plus the four added here.
+
+## Endpoint folder layout (2026-08-23, user-directed)
+
+`src/Endpoints/` reorganized into lowercase route folders mirroring `public/` (auth/, auth/mfa/, mfa/, password/, me/, me/email/, admin/, admin/group/); support classes stay at the root. Class names and the flat `CTG\Userbase\Endpoints` namespace are UNCHANGED (user's call: folders are organizational, names align with routes as lowercase). Mechanism: composer `classmap` entry for `src/Endpoints/` (PSR-4 would force namespace segments to match folder case). Consequence: adding an endpoint file requires `composer dump-autoload` (staging: `make composer CMD="dump-autoload"`). Suite re-run: 834/834. Convention applies to future endpoint layers (demo app).

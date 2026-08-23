@@ -18,7 +18,10 @@
             "CTG\\Userbase\\": "src/",
             "CTG\\DB\\": "lib/ctg-php-db/src/",
             "CTG\\APIServer\\": "lib/ctg-php-api-server/src/"
-        }
+        },
+        "classmap": [
+            "src/Endpoints/"
+        ]
     },
     "autoload-dev": {
         "psr-4": {
