@@ -3077,3 +3077,192 @@ Testing Posture previously allowed `time()` hits in `Util` **and** `Storage`. Wi
 ### Not amended, deliberately
 
 `schema/mysql.sql` itself was not touched (spec-only task); the spec's DDL block carries `access_jti` and `idx_refresh_access_jti`, and the file has to follow when the implementation batch runs. `src/Testing/CTGMemoryGroupStorage::insert` still overwrites a supplied id — the spec now states that both doubles honour one, which is a change the implementation batch owes.
+
+---
+
+## Applying the rulings (2026-08-23)
+
+The six user rulings that touch code, plus the two wording items with an
+implementation surface, applied to `tests/` and `src/`. Tests were
+committed **red** first, per the application order the rulings state,
+then one commit per ruling to green. Judgment calls follow, in the order
+the rulings are numbered.
+
+Final state: **826/826 pipelines, 3417 results, 0 failed, 0 errored, 0
+aborted**, 70/70 files. The three formerly-deliberate reds are all green
+as written — see "The three pre-existing reds", below.
+
+### Session Identity is unreachable from a hand-built actor, so the fixture had to grow a way in
+
+**Context.** Every case about "mine versus the rest" now depends on the
+`jti` binding, which only `startSession` and `renewSession` write.
+`CTGFixedGrants::claims()` fills `jti` with a constant
+(`'000…0'`) that names no refresh record, so an actor built by
+`Fixture::actor()` can never be identified — and the existing session
+fixtures minted their tokens through
+`token_lifecycle->issueRefreshToken`, which does not bind anything.
+
+**Choice.** `CTGUserbaseFixture::session($world, ?$userId, $device)`
+starts a session the way `login` starts one — through
+`$world['auth']->startSession(...)` — and returns
+`{state, actor, token, jti, record}`, where `actor` is the claim array
+that access token actually carries, verified through the world's own
+`CTGJWTService`. `Fixture::sessions($world, $count)` mints several a
+second apart, each from its own device, and leaves the clock at
+`NOW + 10`.
+
+**Why.** A case that hands an operation `session()['actor']` is handing
+it exactly what an endpoint would hand it, which is the only way the
+binding is exercised at all. And the *absence* of a binding is not lost:
+`Fixture::actor()` is now precisely the "caller cannot be identified"
+arrangement, so the doc's three null cases (`changePassword`,
+`listSessions`, `revokeOtherSessions`) are written with the fixture
+helper that already existed.
+
+### `Fixture::sessions()` replaced `issueRefreshToken` in two files, but not in a third
+
+`CTGSessionManagementTest`'s `$smWorld` and the Password Change identity
+cases moved onto `Fixture::sessions()`. `CTGPasswordChangeTest`'s
+`$pcWorld` did **not**: its three remaining pipelines assert
+"nothing was mailed", and `startSession` dispatches `NEW_DEVICE_LOGIN` on
+a novel device. Those pipelines are about the credential check and the
+policy check, not about session identity, so they keep the cheaper
+fixture and the assertion stays exact.
+
+### The verifyMFA race case submits ONCE
+
+**Context.** The doc's case is "the same arrangement reached through
+`verifyMFA` … rejected, `MFA_TOKEN_CONSUMED`, no session is started". The
+first draft called `verifyMFA` twice — once to capture the return value,
+once to capture the error type.
+
+**Choice.** One submission, with the error object and the (never
+assigned) return value both captured from it.
+
+**Why.** The first submission verifies the TOTP code before reaching
+`claimJTI`, and verifying advances `totp_last_step`. A second submission
+with the same code is therefore `TOTP_CODE_REPLAYED` — a true answer to a
+different question. The case is about one call, and it is now written as
+one call.
+
+### `adminCreateUser` holds the validated display name in `$displayName`
+
+`foreach ($roles as $name)` sits between the `name` validation and the
+record assembly, so a `$name` local was silently overwritten with the
+last delegated role and every created user came out named `user`. Caught
+by the new 255-boundary case, which asserted the stored length. The
+variable is `$displayName`, with a comment saying why.
+
+### `CTGMemoryGroupStorage` mints on absent / NULL / `''`, and **not** on `0`
+
+**Context.** The spec says the doubles keep "a non-empty `id` present on
+the record" and mint "only when the key is absent or empty". Under PHP's
+own notion of empty, `0` is empty.
+
+**Choice.** The double mints when the key is absent, `null`, or the empty
+string. A supplied `0` is kept, and the counter is advanced past any
+supplied id so a later storage-assigned one cannot collide.
+
+**Why.** The `effectiveRoles([], [0])` conformance case exists precisely
+to establish that zero is an ordinary identifier and not a sentinel, and
+it is the case this amendment was flagged for. Treating `0` as empty
+would have kept the group-at-zero fixture unconstructible and left the
+anonymous `GroupStorage` in `CTGPermissionResolutionTest` in place —
+which is the thing the ruling asked to remove.
+
+### `tests/run.php` takes an optional filename filter
+
+**Context.** The runner globbed every file, and the suite takes minutes;
+iterating on one conformance file meant running all seventy.
+
+**Choice.** `$argv[1]`, when present, restricts the glob to files whose
+basename contains it. With no argument the behaviour is byte-for-byte
+what it was.
+
+**Why.** It diverges from "api-server's copy, verbatim" (see "## Tests"),
+which is a real cost. It is taken because the alternative — a
+throwaway runner living outside version control — is a file that has to
+be rewritten from memory every time, and because the added branch cannot
+affect a full run. Flagged for the spec owner: if the provenance rule is
+absolute, this is the one line to revert.
+
+### Storage tests: the refresh record's key count moved from eleven to twelve
+
+`CTGStagingRefreshTokenStorageTest` asserts the Data Shapes key order
+exactly. `access_jti` sits after `parent_id` and before `user_agent`, in
+the schema's own column order, so `$rtKeys` and the assertion label both
+moved to twelve.
+
+### `findByAccessJTI` is asserted to ignore liveness, deliberately
+
+The doc says the read "searches the whole table" and leaves ownership to
+the caller. A staging pipeline binds a jti, revokes the record, and
+asserts the read still returns it. Without that case an implementation
+could add `AND revoked_at IS NULL` and pass everything else — and would
+then silently spare nothing for a caller whose chain had been revoked and
+reissued, which is a behaviour change disguised as an optimisation.
+
+### The three pre-existing reds
+
+All three are green as written; none was weakened.
+
+1. **`SESSION_NOT_OWNED` byte-identical to `SESSION_NOT_FOUND`** — green
+   under ruling 5's `WIRE_TYPES`. The pipeline gained two asserts: that
+   the envelope reports `SESSION_NOT_FOUND`, and that the thrown error
+   still carries `SESSION_NOT_OWNED` for internal consumers.
+2. **`GROUP_NOT_FOUND` byte-identical to `USER_NOT_FOUND`** — rewritten
+   per the orchestrator ruling to assert identity in **status, message
+   and `details`**, plus that each keeps its own wire type and that the
+   two are therefore *not* byte-identical. Nothing is hidden between
+   them, so the collapse does not apply.
+3. **`/me/password` … the caller's session still refreshes** — green
+   under ruling 6, and rewritten to the doc's amended wording: three
+   logins, the change carrying only the first login's bearer token, no
+   `Set-Cookie` on the response, that session's refresh 200 and the other
+   two 401.
+
+### Release gates, re-run
+
+- **Gate 1** — `grep -rn '\btime()' src/` returns two hits, both in
+  `src/Util/CTGSystemClock.php`, plus one comment in
+  `CTGUserbaseHTTP` saying not to. `CTG\Userbase\Storage` returns
+  nothing, fallbacks included. `random_bytes` / `random_int` /
+  `mt_rand` hit only `src/Util/CTGSystemRandom.php`.
+- **Gate 4** — ten `_hasher->` call sites. `login` verifies on both
+  branches (`dummyHash` on the no-user branch); `register` hashes once on
+  the fresh branch and once, discarded, on the collision branches. Both
+  audited by counting invocations.
+- **Gate 9** — `scoped_permissions` is read in
+  `hasPermissionInAnyForm`, `hasPermissionOver`, `mayGrant`'s scoped
+  branch, and the two filtered listings (`adminListUsers`,
+  `listGroups`). `hasPermission` reads `permissions` and nothing else.
+- **Gate 10** — the authority-moving writes are unchanged by this batch.
+  `adminCreateUser`'s `roles` is downstream of its `mayDelegateRole`
+  loop, the membership write is downstream of `mayDelegateGroup`, and
+  the two exemptions (`register`, `bootstrapAdmin`) still assign a
+  role fixed in code and no group.
+- **Mechanical checks** — the eager-evaluation grep
+  (`grep -n 'CTGTestPredicates::[a-zA-Z]*(\[\?\$state' tests/*.php`)
+  returns nothing, and no pipeline carries a duplicate stage or assert
+  label. Both were run before every commit; the grep caught one new
+  assertion in `CTGStagingRefreshTokenStorageTest` and it was rewritten
+  to compare inside the closure.
+
+### Live-curl sanity for `/me/email/confirm`
+
+`php -l` clean for all 28 files under `public/` and for `bootstrap.php`.
+Against the staging Apache container, with the seven `USERBASE_*` values
+supplied through a temporary `SetEnv` conf (removed afterwards) and a
+user, a live refresh record and an `email_change` token seeded straight
+into MySQL:
+
+- `POST /me/email/confirm.php` with an unknown token → **422**,
+  `{"type":"VERIFICATION_TOKEN_INVALID","message":"Invalid or expired token"}`
+  — a real round trip through all nine storages, each now constructed
+  with the required clock.
+- `POST /me/email/confirm.php` with the seeded token, **carrying no
+  cookie** → **200**, the profile under the new address, and
+  `Set-Cookie: refresh_token=; Max-Age=0; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict`.
+- `POST /auth/logout.php` emits that header **byte for byte**.
+- The seeded refresh record carried `revoked_at` afterwards:
+  `confirmEmailChange` spared nothing, in a real request.
