@@ -5,10 +5,19 @@ permission-based authorization — the PHP implementation of the userbase
 design doc.
 
 The specification is `docs/spec.md` and it is the source of truth for
-behavior. This repository is currently **scaffolded, not implemented**:
-`src/` holds the directory skeleton from the spec's File structure
-section and nothing else. Build order is the spec's Implementation
-Order section.
+behavior. The design doc it implements lives in the shared `design-docs/`
+directory.
+
+**Status: implemented.** `src/` holds the fourteen `Interfaces`, the five
+`Services`, the five `Util` bindings, the nine `Storage` classes, the
+endpoint layer, and the conformance doubles under `Testing`; `public/`
+holds the 28 entry points and `bootstrap.php` the deployment wiring.
+
+The conformance suite is **788/791 pipelines green**. The three reds are
+deliberate: they are open design questions recorded in the final
+Arbitration section of `DECISIONS-08-22-26.md`, not test defects, and no
+assertion has been weakened to hide them. Every implementation judgment
+call is logged in that same file.
 
 ## Layout
 
@@ -63,8 +72,10 @@ make composer CMD="install"
 make test
 ```
 
-`make test` runs `php tests/run.php` in the web container. With no test
-files present it reports `Files: 0/0 passed` and exits 0.
+`make test` runs `php tests/run.php` in the web container over all 69
+test files. It takes roughly five minutes and currently reports
+`Pipelines: 788/791 passed (3 failed)`, exiting non-zero on those three
+— see Status above.
 
 Other targets: `make shell-web`, `make shell-db`, `make logs`,
 `make reset` (wipes the DB volume, re-runs the schema), `make down`.
@@ -80,3 +91,30 @@ spec's Engine Bindings section is written against the installed 7.x
 source. Nothing else — in particular
 `paragonie/constant_time_encoding` arrives transitively via otphp and is
 deliberately not used; base32 is `Util\CTGBase32Codec`.
+
+## Deploying
+
+`bootstrap.php` is a **template**, not a finished deployment. Two things
+in it must be replaced before it serves real traffic:
+
+- **The `Mailer`.** The default delivers nothing — it writes a line to
+  the SAPI error log with the payload's token values redacted, which is
+  enough to see that a dispatch happened and useless for completing a
+  password reset. Bind a real one.
+- **Nothing else is optional.** Every `USERBASE_*` value below is
+  required and the file throws at wiring time if one is missing.
+
+| Variable | Meaning |
+|----------|---------|
+| `DB_HOST` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` | the MySQL 8.0 connection; `DB_HOST` defaults to `db` |
+| `USERBASE_ISSUER` / `USERBASE_AUDIENCE` | the `iss` and `aud` claims the verifier pins |
+| `USERBASE_ACTIVE_KEY_ID` / `USERBASE_SIGNING_KEY` | the HS256 keyring; the secret is at least 32 octets |
+| `USERBASE_SECRETBOX_KEY` | 32 raw octets, base64-encoded — the TOTP secret cipher's key |
+| `USERBASE_TOTP_LABEL` | the issuer label in the `otpauth://` provisioning URI |
+| `USERBASE_CORS_ORIGINS` | comma-separated exact origins. **`*` is refused**: this API sends the refresh cookie, and a wildcard origin cannot be combined with credentials |
+| `USERBASE_MAX_BODY_SIZE` | request body ceiling in octets; defaults to 1048576 |
+| `USERBASE_BOOTSTRAP_SECRET_HASH` | optional, 64 lowercase hex — the SHA-256 of the console setup secret. Absent, `POST /admin/bootstrap` is unreachable |
+| `USERBASE_EXPOSE_ERROR_DETAILS` | `true` puts a typed error's `details` map on the wire. Leave it unset in production |
+
+The document root is `public/`; `bootstrap.php` sits one directory above
+it and is never servable.
