@@ -2253,6 +2253,237 @@ insert.
 
 ---
 
+Judgment calls made implementing **batch 3** — the nine
+`src/Storage/CTGMySQL*Storage.php` classes against `schema/mysql.sql` in
+the staging container. Every entry is context, choice, why. Nothing
+under `tests/` was touched.
+
+### `JSON_SEARCH`'s escape character is a LITERAL `'|'`, not a bound parameter — MySQL refuses the placeholder
+
+**Context.** The spec is emphatic on this point and gives the statement
+with **four** bound values, the second of which is "the one-character
+string `|` (a pipe)" as `JSON_SEARCH`'s escape-character argument,
+"bound rather than written into the SQL". It argues the case at length:
+a `'\\'` literal reads differently under `NO_BACKSLASH_ESCAPES` and is
+triple-escaped by the time it has been through PHP, a SQL literal and
+LIKE, while "a bound parameter is delivered to the server verbatim
+whatever `sql_mode` is set".
+
+**Choice.** The pattern stays bound; the escape character is written
+into the statement text as the literal `'|'`. Three bound values, in
+order: the escaped pattern, `updated_at`, and the unescaped name for
+`JSON_CONTAINS`. Both statements — `CTGMySQLUserStorage` over `users`
+and `CTGMySQLGroupStorage` over `user_groups` — do it identically, and
+each carries a NOTE saying why.
+
+**Why.** MySQL 8.0 rejects a placeholder in that argument outright:
+`SQLSTATE[HY000]: General error: 1210 Incorrect arguments to ESCAPE`.
+The escape argument of `LIKE` — and of `JSON_SEARCH`, which is a LIKE
+match — must be a constant expression; it is resolved when the statement
+is prepared, before any value is bound, so there is no binding that can
+satisfy it. Every `removeRoleFromAll` pipeline in the staging suite
+errored on this before the change and passes after it.
+
+**The spec's reasoning survives the change, because the pipe does.** The
+whole argument against a literal was about the *backslash*: a backslash
+in a SQL string literal is read by the string parser before LIKE ever
+sees it, and `sql_mode` decides how. A pipe has no meaning to the string
+parser, to LIKE, or to PHP, so `'|'` in the statement text arrives at
+`JSON_SEARCH` as one pipe under every `sql_mode` — which is the property
+the spec chose the pipe for in the first place. Escaping order in
+`_likePattern` is unchanged: pipe first, then `%` and `_`.
+
+**For the spec owner:** the MySQL Schema table's "four bound values"
+row and the `JSON_SEARCH is a LIKE match` subsection need amending —
+value 2 cannot be a placeholder in MySQL. The *choice* of character
+should stay exactly as argued.
+
+### Transactions are raw `START TRANSACTION` / `COMMIT` / `ROLLBACK`, because a storage is handed a `CTGDB` and not a `CTGDBConn`
+
+**Context.** Four operations are transactional by spec —
+`users.update`'s junction reconciliation, `revokeChain`, `renameInRoles`
+and `removeFromRoles` — and `CTGDBConn` is where `beginTransaction()` /
+`commit()` / `rollBack()` live. The construction shape the spec fixes
+(and `CTGStagingFixture::storages()` builds) is
+`['db' => CTGDB, 'random' => RandomSource]`, and `CTGDB` exposes no
+accessor for the connection it wraps.
+
+**Choice.** Each transactional method issues
+`$db->execute('START TRANSACTION')`, does its work, `COMMIT`s, and
+`ROLLBACK`s in a `catch (\Throwable)` before rethrowing.
+
+**Why.** It is the only route to a transaction through the given
+binding. It is also safe with this driver: `CTGDBConn` sets
+`ATTR_EMULATE_PREPARES => false`, MySQL 8.0 accepts all three as
+prepared statements, and they are non-row-producing so `execute()` takes
+them — verified in the container before the first storage was written.
+Because `PDO::beginTransaction()` is never called, `PDO::inTransaction()`
+is not tracking these boundaries; nothing in this library asks it to.
+The alternative — widening the construction shape to take a `CTGDBConn`
+as well — would change a contract the spec pins and the staging fixture
+already builds against. **For the spec owner:** if transactions should
+be driven through `CTGDBConn`, either the construction shape or
+`CTGDB` needs a way to reach it.
+
+### `insert` honours a caller-supplied id and mints one only when it is absent or empty
+
+**Context.** The spec says ids are generated `bin2hex($random->bytes(16))`
+"inside the storage class" and is silent on a supplied `id`; the staging
+suite deliberately supplies none (DECISIONS → Tests — staging). But
+`CTGAuthOps::register` and `CTGTokenLifecycle` pass `'id' => ''` and take
+the return value, and `CTGAdminOps::createPermission` mints the id itself
+and passes it **non-empty**, then returns that same value to its caller.
+
+**Choice.** `$id = (string) ($record['id'] ?? ''); if ($id === '') { mint }`
+— in `users`, `permissions`, `refresh_tokens`, `one_time_tokens`. It is
+the memory doubles' rule, and it is the only one under which
+`createPermission`'s returned entry names the row it wrote.
+`user_groups` is the stated exception: a supplied `id` is **ignored**
+outright, because the spec requires the id to come from
+`AUTO_INCREMENT` and "never a caller-supplied value".
+
+**Why.** Minting unconditionally would break `createPermission`; the
+staging suite cannot see the difference either way, and the operation
+layer can.
+
+### `removeRoleFromAll` stamps `updated_at` from `time()`; the other writes do not touch it
+
+**Context.** The `removeRoleFromAll` statement the spec gives binds
+`updated_at` as its third value, but a storage class is constructed with
+`db` and `random` only — there is no `Clock` in the construction shape,
+and the method takes no instant. `RoleStorage::update`,
+`PermissionStorage::rename` and the two `PermissionStorage` cascades
+take no instant either, and the spec does not say they write one.
+
+**Choice.** The two `removeRoleFromAll` statements bind `time()`.
+`RoleStorage::update`, `PermissionStorage::rename`,
+`renameInRoles` and `removeFromRoles` leave `updated_at` at whatever the
+row already carried.
+
+**Why.** The statement is prescribed with the column in its `SET`, so
+some value must be supplied, and the wall clock is the only one
+available — no conformance case observes it, and the alternative (adding
+a `clock` binding) changes the construction shape. The four silent
+methods take the opposite default for the same reason: the spec
+prescribes no `updated_at` write for them, the memory doubles write
+none, and "observably equivalent to the double" is the standard this
+batch is held to. **For the spec owner:** either the storages should
+take a `Clock`, or `removeRoleFromAll` should carry an `$at` parameter —
+a wall-clock read inside a storage class is the one place in this
+library where time is not injected.
+
+### There is no shared storage base class
+
+**Context.** All nine classes repeat the same twelve-line constructor
+and, between them, three small private helpers (`_shape`, a JSON list
+decode, a LIKE-pattern escape).
+
+**Choice.** Nine files, no ancestor, each helper private to the class
+that uses it.
+
+**Why.** The Class Inventory and the File structure both say
+`Storage/ (9 CTGMySQL*Storage)`, and a tenth class in that namespace is
+a class the spec does not describe. The duplication is small, entirely
+private, and each copy is free to differ — `users` and `user_groups`
+escape LIKE patterns, `one_time_tokens` decodes a JSON *map* rather than
+a list, and `roles` reads a `TINYINT` back as a `bool`. Extracting it
+would put a shared class between a port binding and its contract for
+about forty lines.
+
+### `random` is required by all nine, including the four that never draw from it
+
+`roles` is keyed by name, `user_groups` and `login_attempts` are
+`AUTO_INCREMENT`, and a jti is minted by the caller — those four classes
+never call `$random->bytes()`. They still take it and still refuse
+construction without it (`INVALID_ARGUMENT`, naming the binding), because
+the spec's Class Inventory says "Each takes
+`['db' => CTGDB, 'random' => RandomSource]`" and the staging fixture
+builds all nine from one loop-shaped literal. Uniform construction is
+what lets a deployment wire the set without knowing which of them mints
+anything.
+
+### `revokeChain`'s recursive CTE walks both directions by joining the row it is standing on
+
+**Context.** MySQL's recursive CTE may reference itself exactly once in
+the recursive member and not inside a subquery, which makes "follow
+`parent_id` and `replaced_by_id` **upwards** as well as downwards"
+awkward: the CTE carries ids, and going up needs the *current member's*
+own link columns.
+
+**Choice.** The recursive member joins `refresh_tokens` twice — once as
+`m` on `m.id = c.id` to recover the member's own links, once as `r` for
+the candidate — with
+`r.parent_id = c.id OR r.replaced_by_id = c.id OR r.id = m.parent_id OR r.id = m.replaced_by_id`.
+`UNION` (distinct) terminates it on a cycle.
+
+**Why.** It references the CTE once, needs no `JSON_TABLE` or
+`WITH … UPDATE`, and holds on the MySQL 8.0 / MariaDB 10.5 floor the
+spec sets. The staging suite's middle-link case is what proves the
+upward arm: revoking from the middle of a spent chain must reach the
+live descendant *and* the already-revoked ancestor.
+
+### `incrementFailure` is an UPDATE then a read, and reports 0 for an unrecorded jti
+
+`UPDATE used_jtis SET failure_count = failure_count + 1 WHERE jti = ?`
+returns 0 affected rows when the jti is not in the ledger, which is the
+contract's "returns 0 and creates nothing"; only when it changed a row
+does the method read the new value back. The alternative — read, add
+one, write — would be two statements with a race between them for the
+same result.
+
+### Every storage failure is `CTGDBError`, unwrapped
+
+No `try`/`catch` translates a `CTGDBError` anywhere in `src/Storage/`.
+The transactional methods catch `\Throwable` solely to issue a
+`ROLLBACK` and rethrow the same object. This is the spec's rule
+("`CTGDBError` is not translated"), and it is what the staging suite's
+eight uniqueness cases assert by class.
+
+### Batch 3's target files, and what is still red in them
+
+All ten staging files are fully green:
+
+| File | Pipelines green | Red |
+|------|-----------------|-----|
+| `CTGStagingUserStorageTest` | 22 | 0 |
+| `CTGStagingRoleStorageTest` | 9 | 0 |
+| `CTGStagingGroupStorageTest` | 12 | 0 |
+| `CTGStagingPermissionStorageTest` | 11 | 0 |
+| `CTGStagingRefreshTokenStorageTest` | 13 | 0 |
+| `CTGStagingOneTimeTokenStorageTest` | 7 | 0 |
+| `CTGStagingRecoveryCodeStorageTest` | 8 | 0 |
+| `CTGStagingLoginAttemptStorageTest` | 6 | 0 |
+| `CTGStagingUsedJTIStorageTest` | 7 | 0 |
+| `CTGStagingFlowTest` | 8 | 0 |
+
+**Suite totals.** 103 green and 0 red across the ten target files;
+**707/791 pipelines, 0 aborted** across the whole suite under
+`cd staging && make test`, up from 604/791 at the start of the batch.
+The 84 pipelines still red are all in the endpoint files and all
+report the same cause — `Class "CTG\Userbase\Endpoints\CTGUserbaseHTTP"
+not found` (82) and `CTGUserbaseCookie` (2) — which is **batch 4**, not
+yet written. No test was found to be wrong, and no test was changed.
+
+**Wall clock.** The full suite takes **4m59s** (`time make test`,
+container time, 900s Makefile timeout — comfortable). Of that, the
+staging files are the overwhelming majority: 103 pipelines, each of
+which truncates all ten tables in its first stage, is ~10 TRUNCATEs ×
+103 plus the schema work, and the all-fakes suite that used to be the
+whole run finished in well under a minute. **Nothing can be done about
+it without touching `tests/`** — `reset()` lives in
+`CTGStagingFixture::storages()` and is called by every pipeline, and the
+brief forbids editing that file. For the record, the two things that
+would help if the fixture were ever in scope: `DELETE FROM` instead of
+`TRUNCATE` for the eight tables whose AUTO_INCREMENT nothing asserts
+(TRUNCATE is DDL and commits per table; DELETE on an empty table is
+nearly free), or one `SET FOREIGN_KEY_CHECKS = 0` / restore around the
+whole run rather than around each reset. Both are fixture changes, and
+the AUTO_INCREMENT reset is load-bearing for `user_groups` — the group
+cases assert ids restarting at 1 — so `user_groups` would have to keep
+its TRUNCATE either way.
+
+---
+
 ## Arbitration
 
 The four pipelines the batch-2 implementation flagged as unsatisfiable
