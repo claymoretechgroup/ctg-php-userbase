@@ -173,6 +173,8 @@ class CTGAdminOps {
 
         $email = $this->_requireEmail($input['email'] ?? '');
         $this->_requirePassword((string) ($input['password'] ?? ''));
+        // NOT `$name`: the role-delegation loop below binds that name, and the display name must survive it.
+        $displayName = CTGAuthOps::requireName($input['name'] ?? null);
 
         $roles = array_key_exists('roles', $input) ? (array) $input['roles'] : ['user'];
         $roles = $this->_resolvedRoleNames($roles);
@@ -197,7 +199,7 @@ class CTGAdminOps {
         }
 
         $record = $this->_newUserRecord($email, (string) $input['password'], [
-            'name'              => $input['name'] ?? null,
+            'name'              => $displayName,
             'roles'             => $roles,
             'status'            => $status,
             'email_verified_at' => $verified ? $this->_clock->now() : null,
@@ -224,7 +226,7 @@ class CTGAdminOps {
 
         $fields = [];
         if (array_key_exists('name', $input)) {
-            $fields['name'] = $input['name'] === null ? null : (string) $input['name'];
+            $fields['name'] = CTGAuthOps::requireName($input['name']);
         }
 
         $locking = false;

@@ -18,6 +18,9 @@ class CTGAuthOps {
     // The hard ceiling on a password, enforced whatever password_max_length is configured with
     public const PASSWORD_MAX_CEILING = 256;
 
+    // The width `users.name` gives the column, and therefore the point past which a display name cannot be stored at all
+    public const NAME_MAX_LENGTH = 255;
+
     // The four composition requirements, in the order details.failed reports them
     public const COMPOSITION_RULES = ['uppercase', 'lowercase', 'digit', 'special'];
 
@@ -189,6 +192,7 @@ class CTGAuthOps {
 
         $email = $this->_requireEmail($input['email'] ?? '');
         $this->_requirePassword((string) ($input['password'] ?? ''));
+        $name = self::requireName($input['name'] ?? null);
 
         $now      = $this->_clock->now();
         $existing = $this->_users->findByEmail($email);
@@ -217,7 +221,7 @@ class CTGAuthOps {
             'id'                => '',
             'email'             => $email,
             'password_hash'     => $this->_hasher->hash((string) $input['password']),
-            'name'              => $input['name'] ?? null,
+            'name'              => $name,
             'roles'             => ['user'],
             'group_ids'         => [],
             'status'            => 'pending',
@@ -793,7 +797,7 @@ class CTGAuthOps {
             return $this->_profile($user);
         }
 
-        $name = $input['name'] === null ? null : (string) $input['name'];
+        $name = self::requireName($input['name']);
         $this->_users->update((string) $user['id'], [
             'name'       => $name,
             'updated_at' => $this->_clock->now(),
@@ -1029,6 +1033,26 @@ class CTGAuthOps {
      * Static Methods
      *
      */
+
+    // :: MIXED -> ?STRING
+    // The User Display Name rule, shared by the four operations that write the field: register, updateProfile, adminCreateUser, adminUpdateUser.
+    // Returns the name unchanged — NULL stays NULL — and throws INVALID_ARGUMENT when it is longer than NAME_MAX_LENGTH code points.
+    // NOTE: Length is the ONLY constraint. There is no character class, no pattern, and no normalization: a display name is a person's name.
+    // NOTE: Measured in Unicode code points, because VARCHAR(255) under utf8mb4 is 255 characters and this spec measures length that way everywhere else.
+    // NOTE: Validated rather than truncated — truncating would silently store a different name than the one the user typed.
+    public static function requireName(mixed $name): ?string {
+        if ($name === null) {
+            return null;
+        }
+        $value = (string) $name;
+        if (mb_strlen($value, 'UTF-8') > self::NAME_MAX_LENGTH) {
+            throw new CTGUserbaseError(
+                'INVALID_ARGUMENT',
+                'name must be at most ' . self::NAME_MAX_LENGTH . ' characters'
+            );
+        }
+        return $value;
+    }
 
     // :: STRING -> STRING
     // The Unicode class each composition requirement is satisfied by — categories, never ASCII ranges
