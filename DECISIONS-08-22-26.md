@@ -1598,3 +1598,241 @@ names that must NOT exist — `PASSWORD_BREACHED`,
 `REFRESH_TOKEN_REVOKED`, `GROUP_NAME_INVALID` — are guarded by three
 pipelines in `CTGErrorConstructionTest.php`. Adding any of them would
 pass every other case in the suite while diverging from the design.
+
+## Tests — staging
+
+Judgment calls made writing the staging suite — the nine
+`CTGStaging<Name>StorageTest.php` files, `CTGStagingFlowTest.php` and the
+`CTGStagingFixture.php` they share, running the real
+`CTG\Userbase\Storage\CTGMySQL*Storage` classes against
+`schema/mysql.sql` in the `ctg-php-staging` MySQL 8.0 container. Every
+entry is context, choice, why.
+
+### The skip gate is a CTGTest subclass, not a runner flag or an early return
+
+**Context.** The brief requires the staging files to LOAD everywhere and
+to skip cleanly when there is no database, so the all-fakes suite stays
+meaningful without the container. ctg-php-test's skip mechanism is
+`CTGTest::skip(targetLabel, condition)` — a directive naming an existing
+operation label, validated at `start()`. There is no pipeline-level or
+file-level skip, and no public accessor for a pipeline's labels, so
+nothing outside the builder can enumerate what to gate.
+
+**Choice.** `CTGStagingTest extends CTGTest` in `tests/CTGStagingFixture.php`
+overrides `stage`, `assert` and `chain` to append the operation and then,
+when `CTGStagingFixture::available()` is false, a `skip` for exactly that
+label. Every staging pipeline is built with `CTGStagingTest::init` instead
+of `CTGTest::init`; nothing else in the files changes.
+
+**Why.** It gates at the only place that knows the labels — the builder —
+and it reports through the framework's own counters: `skipped`, not
+`passed` and not `aborted`. The alternatives were worse. Returning `[]`
+from the file reports zero pipelines and looks identical to a file
+nobody wrote. Wrapping every file's pipelines in one outer pipeline with
+one skipped `chain` collapses nine files' worth of pipeline counts into
+nine. A runner change is out of scope and would be a ctg-php-test change
+made for one consumer.
+
+`CTGTest`'s constructor is `private` and `init()` is `return new static(...)`
+— the subclass works because the `new static` call site is inside
+`CTGTest`, where the constructor is declared. That is load-bearing and
+would break if `init` were ever moved out of the class.
+
+**Availability is probed once.** `available()` memoizes a single
+`CTGDBConn::init` plus `SELECT 1`, catching `\Throwable` and turning
+every failure mode — no container, wrong credentials, no driver — into
+one `false`. A dead container therefore costs one connection attempt for
+the whole run rather than one per pipeline, and no staging file can
+abort at load time for want of a database.
+
+### `reset()` truncates with FOREIGN_KEY_CHECKS off, and runs inside `storages()`
+
+**Context.** Each pipeline needs the ten tables empty. TRUNCATE is
+refused outright on any table named by a foreign key — `users` and
+`user_groups` both are — whether or not the referencing table holds
+rows, so a FK-safe *order* is not sufficient on its own.
+
+**Choice.** `SET FOREIGN_KEY_CHECKS = 0`, truncate all ten in
+child-before-parent order anyway, then `SET FOREIGN_KEY_CHECKS = 1` in a
+`finally`. `CTGStagingFixture::storages()` calls it before constructing
+the storages, so every pipeline's first stage starts from an empty
+schema without saying so.
+
+**Why.** TRUNCATE resets AUTO_INCREMENT, which DELETE does not: group
+ids restart at 1 in every pipeline, so a case can assert that the second
+insert's id exceeds the first without depending on what ran before it.
+The declared order is kept even though the checks are off, because it is
+the order a reader would need if the flag were ever dropped.
+
+### Staging cases never choose an id for a random-keyed table
+
+**Context.** `CTGMemoryUserStorage::insert` honours a caller-supplied
+`id` and assigns one only when it is absent; the spec's Storage
+implementation notes say the MySQL bindings generate
+`bin2hex($random->bytes(16))` inside the storage class and are silent on
+what happens to a supplied `id`.
+
+**Choice.** `CTGStagingFixture::userRecord`, `permissionRecord`,
+`refreshRecord` and `oneTimeRecord` carry NO `id` key, and every case
+takes the id `insert` returns. `roleRecord` and `groupRecord` are
+unaffected — `roles` is keyed by name and `user_groups` is
+AUTO_INCREMENT. `jtiRecord` takes the jti explicitly, because the jti IS
+the key and the caller mints it.
+
+**Why.** It is the one behaviour the spec does not pin, so a staging
+case that supplied an id would be asserting an unstated rule and would
+go red against a conforming implementation. Taking the returned id also
+matches how every service calls these methods.
+
+### Storage failures are asserted as `CTGDBError`, by class
+
+**Context.** The spec is explicit that `CTGDBError` is not translated:
+there is no error type in the 53-type table for a storage failure and
+adding one is forbidden, so it propagates unchanged. Six of this
+schema's constraints — `uq_users_email`, the `roles` primary key,
+`uq_user_groups_name`, `uq_permissions_name`, `uq_refresh_hash` /
+`uq_refresh_parent`, `uq_ott_purpose_hash`, `uq_recovery_user_hash` and
+the `used_jtis` primary key — are only reachable as a thrown failure.
+
+**Choice.** `CTGStagingFixture::threw(callable)` returns the throwable's
+class name or `'NO_THROW'`, and the uniqueness cases assert
+`CTG\DB\CTGDBError::class`. There is no attempt to assert a message or a
+SQLSTATE.
+
+**Why.** The class is the contract; the message is the driver's. A case
+asserting `'23000'` or the text of MySQL's duplicate-key error would
+break on a MySQL point release without anything in this library having
+changed.
+
+### The junction is written only through `users.update(['group_ids' => …])`
+
+**Context.** The brief asks for the membership-FK behaviour "the way the
+spec says". The spec says two different things for the two directions:
+`fk_members_user` / `fk_members_group` are `ON DELETE CASCADE`, so
+deleting either parent removes the row; but membership *writes* go
+through `INSERT IGNORE`, which **downgrades a foreign-key violation to a
+warning** — "a caller writing the junction directly gets no error and no
+row."
+
+**Choice.** The insert-side case writes `group_ids => [4242]` through
+`users.update` and asserts three things: nothing was raised, no junction
+row exists, and the user reads back with `group_ids => []`. The
+delete-side cases assert the cascade through raw `COUNT(*)` reads of
+`user_group_members`. No case inserts into the junction directly.
+
+**Why.** Asserting a thrown FK error on the write side would contradict
+the spec and would go red against a conforming `INSERT IGNORE`
+implementation. The raw count is what tells a dropped row from a stored
+one, since the storage's own read would report `[]` either way.
+
+### The wildcard-escape hazard is asserted three ways, not one
+
+**Context.** The spec pins one conformance case for the `JSON_SEARCH`
+escape argument: `ops_role` versus `opsxrole`, over users and again over
+groups. The all-fakes suite expresses it through
+`CTGMemoryUserStorage::modifiedIds()`, which the real storages do not
+have.
+
+**Choice.** Staging asserts it by reading the surviving role lists back
+out of the tables: a user holding only `opsxrole`, a user holding both,
+a group conferring only `opsxrole`, a group conferring both — plus the
+returned change count, which is the observable that replaces
+`modifiedIds()`. A fourth case does the same for `%` (`a%b` versus
+`axxxb`), and `CTGStagingFlowTest` runs the whole thing through
+`deleteRole` so the two cascades are seen together.
+
+**Why.** An implementation that drops the escape argument strips
+`opsxrole` from the lookalike holder AND returns a change count one too
+high, so both halves of the assertion move together; the count alone
+would also catch a statement that matched the right rows for the wrong
+reason. Percent is added because a role name cannot contain one but
+`removeRoleFromAll` is a storage method and must not assume its argument
+passed validation — which is exactly what the spec says about escaping
+the pipe.
+
+### `revokeChain`'s count is asserted against a chain that is partly spent
+
+**Context.** The return value is "the number of rows THIS call revoked",
+with the `revoked_at IS NULL` predicate on the UPDATE and not on the
+SELECT — already-revoked members are chain members but are not counted.
+
+**Choice.** Three cases. A chain built the way `rotateRefreshToken`
+builds one (each rotation revokes its predecessor) is revoked from its
+MIDDLE link: the count is 1, and the two already-revoked links keep
+their ORIGINAL `revoked_at` stamps rather than being restamped. A wholly
+live three-link chain returns 3, and revoking it again returns 0 with no
+stamp moved. A second, unrelated chain in the same table is untouched.
+
+**Why.** The middle-link case is the one that fails an implementation
+that puts the predicate on the SELECT (which would return 0 and leave
+the live descendant live) and also the one that fails an implementation
+that walks only one direction. The unchanged stamps are what distinguish
+"not counted" from "counted but re-revoked".
+
+### The same-second attempt case is asserted directly
+
+**Context.** `countFailuresSince`'s strict `>` against the last success
+is a deliberate reading of "since the last success", and the spec says
+so in as many words: a failure recorded in the same whole second as a
+success is not counted, because the alternative counts a failure that
+may have preceded the success.
+
+**Choice.** A case records a success and a failure at the identical
+clock instant, asserts 0, then records one a second later and asserts 1.
+Every timestamp in the file comes from the injected fixed clock.
+
+**Why.** It is the one comparison where a plausible implementation
+(`>=`) passes every other case in the file, and the fixed clock is what
+makes "the same whole second" expressible at all.
+
+### The flow file re-asserts nothing the all-fakes suite already pins
+
+**Context.** `CTGStagingFlowTest` could restate any conformance case
+over real storages.
+
+**Choice.** Eight pipelines, each about a fact that has to survive the
+trip through MySQL: the register→verify→login lifecycle landing as real
+rows in four tables; rotation as a parent/successor pair in
+`refresh_tokens`; reuse detection with `revoked_count` read back from
+the thrown error and from the dispatched mail; bootstrap→role→group→
+membership reaching a resolved GRANTS and then an issued access token's
+`group_ids` claim; `deleteRole` cascading through both `users` and
+`user_groups` with the `opsxrole` lookalike surviving; `deleteGroup`
+emptying the junction; and `adminDeleteUser` ending sessions by
+revocation rather than by a foreign key — `refresh_tokens` has none.
+
+**Why.** The per-storage files own the contract methods. What the flow
+file owns is the cross-table facts, which is where a real database can
+disagree with nine in-memory maps that each behave perfectly on their
+own.
+
+### One connection, one CTGDB, nine storages
+
+**Context.** The spec gives each storage `['db' => CTGDB, 'random' => RandomSource]`.
+`revokeChain`, `renameInRoles`, `removeFromRoles` and the membership
+reconciliation are transactional, and `CTGDBConn` owns transaction
+state.
+
+**Choice.** `storages()` builds one `CTGDBConn` (memoized on the
+fixture), wraps it in one `CTGDB`, and hands that same instance to all
+nine storages along with one shared `CTGScriptedRandom`.
+
+**Why.** Two connections would put a storage's transaction and another
+storage's read on different sessions, which is not how the library is
+deployed and would make `renameInRoles`'s `FOR UPDATE` locks
+unobservable. The shared random source is also what the real bootstrap
+does, and the fixture's octet stream is digests of a counter, so no two
+draws collide — which matters more here than in the all-fakes suite,
+because `uq_recovery_user_hash` turns a repeated draw into an insert
+failure rather than a duplicate map entry.
+
+### Mechanical checks
+
+Both are clean across `tests/CTGStaging*.php`. The eager-evaluation grep
+(`grep -n 'CTGTestPredicates::[a-zA-Z]*(\[\?\$state' tests/*.php`)
+returns nothing — every cross-part comparison in the staging files is
+written inside its assert closure and returns a bool. The duplicate
+stage/assert label check returns nothing; it matters more here than in
+the conformance batches, because a duplicate label would also collide
+with the skip gate's per-label directive and turn `INVALID_SKIP` into a
+whole-file abort.
