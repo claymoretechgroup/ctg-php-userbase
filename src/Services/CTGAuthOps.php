@@ -82,7 +82,7 @@ class CTGAuthOps {
     // Consumes the shared configuration map plus every contract and service
     // NOTE: Validates eagerly; every violation is INVALID_ARGUMENT at construction, naming what is wrong
     public function __construct(array $config) {
-        $this->_policy = self::_validateConfig($config);
+        $this->_policy = self::validateSharedConfig($config);
 
         $this->_clock             = $config['clock'];
         $this->_random            = $config['random'];
@@ -274,9 +274,11 @@ class CTGAuthOps {
         $this->_loginAttempts->record($email, $input['ip'] ?? null, true, $now);
 
         if ($user['totp_enabled'] === true) {
+            // The three list claims, all empty and all present — built from
+            // GRANT_KEYS so this file names no claim key it must never read
             $challenge = $this->_jwt->issue(
                 (string) $user['id'],
-                ['permissions' => [], 'scoped_permissions' => [], 'group_ids' => []],
+                array_fill_keys(CTGJWTService::GRANT_KEYS, []),
                 'mfa_pending',
                 $this->_policy['mfa_pending_ttl']
             );
@@ -358,10 +360,16 @@ class CTGAuthOps {
             if ($error->type === 'REFRESH_TOKEN_REUSED') {
                 $owner = $this->_users->findById((string) $error->data['user_id']);
                 if ($owner !== null) {
-                    $this->_mail(Mailer::REFRESH_REUSE_DETECTED, (string) $owner['email'], [
-                        'at'            => $this->_clock->now(),
-                        'revoked_count' => $error->data['revoked_count'],
-                    ]);
+                    // A notification with nowhere to go must not turn a detected
+                    // theft into a fatal error — the same reason the null-owner
+                    // branch skips the dispatch rather than failing
+                    try {
+                        $this->_mail(Mailer::REFRESH_REUSE_DETECTED, (string) $owner['email'], [
+                            'at'            => $this->_clock->now(),
+                            'revoked_count' => $error->data['revoked_count'],
+                        ]);
+                    } catch (\Throwable) {
+                    }
                 }
             }
             throw $error;
@@ -989,7 +997,7 @@ class CTGAuthOps {
             if (!$this->_policy['password_require_' . $rule]) {
                 continue;
             }
-            if (preg_match(self::_compositionPattern($rule), $password) !== 1) {
+            if (preg_match(self::compositionPattern($rule), $password) !== 1) {
                 $failed[] = $rule;
             }
         }
@@ -1012,7 +1020,7 @@ class CTGAuthOps {
 
     // :: STRING -> STRING
     // The Unicode class each composition requirement is satisfied by — categories, never ASCII ranges
-    private static function _compositionPattern(string $rule): string {
+    public static function compositionPattern(string $rule): string {
         return match ($rule) {
             'uppercase' => '/\p{Lu}/u',
             'lowercase' => '/\p{Ll}/u',
@@ -1023,7 +1031,7 @@ class CTGAuthOps {
 
     // :: ARRAY -> ARRAY
     // Eager validation of the shared configuration map. Returns the resolved policy scalars.
-    private static function _validateConfig(array $config): array {
+    public static function validateSharedConfig(array $config): array {
         foreach (self::CONTRACT_BINDINGS as $key => $contract) {
             if (!(($config[$key] ?? null) instanceof $contract)) {
                 throw new CTGUserbaseError('INVALID_ARGUMENT', $key . ' is not bound');
