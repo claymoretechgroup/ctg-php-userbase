@@ -74,7 +74,7 @@ class CTGMemoryGroupStorage implements GroupStorage {
     }
 
     // :: ARRAY -> INT
-    // Assigns the identifier and returns it — ids are storage-assigned and never chosen by a caller
+    // Returns the id it stored: a non-empty caller-supplied one, or the next value of the stable integer counter
     // NOTE: A duplicate name throws, standing in for the unique index the MySQL binding carries
     public function insert(array $record): int {
         $this->_record('insert');
@@ -84,7 +84,18 @@ class CTGMemoryGroupStorage implements GroupStorage {
                 throw new \RuntimeException(static::class . ": duplicate group name '{$name}'");
             }
         }
-        $id = ++$this->_sequence;
+        // A caller-supplied id is HONOURED, matching CTGMemoryUserStorage and CTGMySQLUserStorage.
+        // `GroupStorage` is still storage-assigned as a CONTRACT — insert returns the id it stored and no
+        // library caller supplies one — but a case that names an id is stating a fixture, not exercising a
+        // route, and the two doubles have to agree or the same fixture means different things on each side.
+        // NOTE: Absent, NULL and '' mint; 0 does not. Zero is an ordinary identifier and not a sentinel, which
+        //       is exactly what the effectiveRoles([], [0]) case is about, so PHP's own notion of "empty"
+        //       cannot be the test here.
+        $supplied = $record['id'] ?? null;
+        $id = ($supplied === null || $supplied === '') ? ++$this->_sequence : (int) $supplied;
+        if ($id > $this->_sequence) {
+            $this->_sequence = $id;
+        }
         $stored = array_merge(self::FIELD_DEFAULTS, $record, ['id' => $id]);
         $stored['roles'] = array_values($stored['roles']);
         $this->_records[$id] = $stored;
