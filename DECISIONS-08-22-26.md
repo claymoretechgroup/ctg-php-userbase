@@ -1336,3 +1336,265 @@ duplicate `stage`/`assert` labels inside one pipeline, which
 **runner-level abort**, not a red pipeline. Three occurrences in
 `CTGGroupMembershipTest` were found and renamed that way.
 
+
+### Batch 4 instruments: a seam-owning server subclass, not a new double
+
+**Context.** The Endpoint Layer cases are request-shape-in /
+response-shape-out. Under the CLI SAPI `header()` is a no-op and
+`headers_list()` returns `[]`, so an emitted response cannot be read
+back, and the seams that wrap ambient request and response state belong
+to `CTGAPIServer` — not to anything in `src/Testing`.
+
+**Choice.** `tests/CTGUserbaseTestServer.php` carries two classes: a
+`CTGUserbaseTestServer extends CTGAPIServer` overriding the eleven
+seams, and a `CTGUserbaseEndpoints` helper that composes a producer
+class's static methods over a fixture world through
+`CTGUserbaseHTTP::buildServerConfig` and serves one request. Neither is
+a library citizen; the file is not globbed by `tests/run.php`.
+
+**Why.** It is exactly api-server 2.0's documented Testing → Subclass
+Hook Pattern, and `lib/ctg-php-api-server/tests/CTGAPIServerLifecycleTest.php`
+already runs on it. Adding a sixteenth `src/Testing` double would have
+put a transport concern inside a library whose Release Gate 1 keeps
+transport at the edge.
+
+Two details of the harness are load-bearing:
+
+- **The captured body is `?STRING`, `NULL` when nothing was written.**
+  A 204 must carry "no body at all", which is not the same as `''`, and
+  a name-keyed header map cannot represent a repeated line — so
+  `Set-Cookie` assertions read an ordered `[name, value]` list instead.
+- **The refresh cookie's name is spelled out as a literal** rather than
+  read from `CTGUserbaseCookie::NAME`. The harness has to be able to
+  build a request before the class under test exists; the design doc
+  fixes the name, so the literal is the contract, not a shortcut.
+
+### Every serve builds its own world, and CORS comes from a fixed policy
+
+The deployment map the harness hands `buildServerConfig` names a single
+origin, credentials, and a 1 MiB body cap, and every request presents
+that origin. Two consequences the cases rely on: the CORS headers a
+response earns are observable (a wildcard policy would emit no `Vary`
+and no credentials header), and `max_body_size` is non-zero so the
+413 path exists even though no case exercises it.
+
+### The 28 producer class names were derived, and only six are stated
+
+**Context.** The spec names `CTGUserbaseAuthLogin`,
+`CTGUserbaseAuthMFAVerify`, `CTGUserbaseMe`, `CTGUserbaseMeEmailConfirm`,
+`CTGUserbaseAdminUser` and `CTGUserbaseAdminGroupMember`, and gives the
+rule for the other twenty-two: `CTGUserbase` + the path segments in
+PascalCase with acronyms uppercased.
+
+**Choice.** The remaining twenty-two were derived by that rule and
+written into the test files —
+`CTGUserbaseAuthRegister`, `CTGUserbaseAuthVerifyEmail`,
+`CTGUserbaseAuthRefresh`, `CTGUserbaseAuthLogout`,
+`CTGUserbasePasswordForgot`, `CTGUserbasePasswordReset`,
+`CTGUserbaseMFASetup`, `CTGUserbaseMFAConfirm`, `CTGUserbaseMFADisable`,
+`CTGUserbaseMePassword`, `CTGUserbaseMeEmail`,
+`CTGUserbaseMeEmailRevert`, `CTGUserbaseMeSessions`,
+`CTGUserbaseMeSession`, `CTGUserbaseAdminBootstrap`,
+`CTGUserbaseAdminUsers`, `CTGUserbaseAdminRoles`,
+`CTGUserbaseAdminRole`, `CTGUserbaseAdminGroups`,
+`CTGUserbaseAdminGroup`, `CTGUserbaseAdminPermissions`,
+`CTGUserbaseAdminPermission`.
+
+**Why.** A test file has to name the class it composes. **Flagged for
+the implementer:** if any of the twenty-two lands under a different
+name, the affected file goes red for the wrong reason — rename the
+`use` line, not the case.
+
+### `readRefreshCookie`'s four cases are bound against `CTGRequest::cookies()`
+
+**Context.** The design doc's Endpoint Layer names three cookie
+operations and gives four conformance cases for the reader. The PHP
+spec's Cookie handling section **deletes** the reader —
+"`CTGUserbaseCookie` has no reader" — and states that
+`CTGRequest::cookies()`'s rules are the doc's `readRefreshCookie` rules
+verbatim.
+
+**Choice.** The four reader cases run against
+`(new CTGRequest(...))->cookies('refresh_token')`, which is what an
+endpoint actually calls. They are green today, since api-server is
+vendored.
+
+**Why.** Binding them to a method the PHP binding does not have would
+have made four cases permanently red against a correct implementation.
+The behavior asserted is the doc's, unchanged: first `=` separates,
+names are case-sensitive, values are opaque, a pair with no `=` is
+dropped, absent and empty both yield null. **Flagged for the doc/spec
+owners:** the doc's three-operation list and the spec's two-method class
+disagree in surface, not in behavior; the doc could say the reader may
+be satisfied by the platform's request object.
+
+### `GET /admin/users/u1` "must not resolve" is bound as its observable consequence
+
+**Context.** The doc says the path-segment form "is not an endpoint of
+this API and must not resolve". Under this binding a path resolves to a
+file in `public/` and a server serves one path, so there is no router to
+ask, and the harness composes producers rather than matching URLs.
+
+**Choice.** Bound as the two things a client can actually observe: the
+item endpoint reads its identifier from the query string and refuses a
+body-supplied one with `{"id":"Required"}`, and the collection endpoint
+declares no identifier at all, so an `id` on `/admin/users` returns the
+whole listing rather than one profile.
+
+**Why.** The unroutable path is a deployment fact — no file exists at
+`public/admin/users/u1.php` — and asserting it would be asserting about
+Apache. The behavioral half is what a conforming implementation could
+get wrong, and that is what is bound.
+
+### Item-endpoint sweep: five endpoints, four files
+
+The doc's "assert for all five item endpoints — user, group, role,
+permission, session — and for the membership endpoint" is spread across
+the four group files that own those paths (`CTGEndpointAdminUsersTest`,
+`CTGEndpointAdminGroupsTest`, `CTGEndpointAdminRolesTest`,
+`CTGEndpointAdminPermissionsTest`) plus `CTGEndpointSessionTest`, one
+pipeline each, rather than gathered into a single sweep pipeline. Each
+asserts the same three things: the query form resolves, a body-supplied
+identifier does not, and an absent one is a 400 keyed `id` or `name`.
+
+### Three files carry cases no single endpoint group owns
+
+`CTGEndpointMappingTest` binds the Error mapping bullets against
+`toHTTPError` directly, in both `expose` settings, because that is how
+the doc words them ("a `GROUP_NOT_FOUND` **reaching the mapping**").
+`CTGEndpointCookieTest` binds the three cookie operations.
+`CTGEndpointCrossCuttingTest` binds the three obligations that are about
+every response rather than one endpoint: no body anywhere carries a
+refresh token, the CORS headers are on all seven status kinds, and a
+non-JSON body is refused at every path.
+
+Two mapping bullets are bound end to end instead, because they are
+stated about a response rather than about the function: the
+`/password/forgot` enumeration case and the
+`PASSWORD_POLICY_VIOLATION` exposure case, both in
+`CTGEndpointPasswordTest`, and the Subset Rule refusal, in
+`CTGEndpointMappingTest` through `PATCH /admin/user?id=` — "the response
+does not name which role tripped it" cannot be asserted about a status
+and an envelope shape alone.
+
+### `scoped` is asserted at both layers, deliberately
+
+`POST /admin/roles` without `scoped` is a **400** parameter failure here
+and an `INVALID_ARGUMENT` **422** in `CTGRoleCRUDTest`, which calls
+`createRole` directly. Both are correct and the spec says so; the pair
+is the thing that catches an implementation that pushed the check
+entirely to one layer. The uncoerced-string case asserts six values in
+one pipeline — `"true"`, `"false"`, `0`, `1`, `null` all 400, real
+`false` accepted — because a lenient boolean would pass a case that
+tested only `"true"`.
+
+### Endpoint cases the doc does not state, and why four were added anyway
+
+The Endpoint Layer conformance block states no case for
+`/admin/bootstrap`, `/mfa/*`, `/password/reset`, `/auth/verify-email` or
+`/me/email/*`. Four pipelines were added outside the block, each from a
+normative statement elsewhere in the two documents rather than invented:
+the bootstrap row of the endpoint table (201 + profile) and its
+`ADMIN_EXISTS` mapping, the `/me/email/revert` row of the cookie table,
+and the spec's Endpoint Binding rule 5 (a malformed `name` on
+`PUT /admin/permission` is a 400 keyed `name`, never a 404). Each names
+its source in the file header.
+
+### Batch 4 does not re-bind what batch 2 already reached for
+
+The "401 reuse response carries no `details` in either
+`expose_error_details` setting" case is bound in `CTGRefreshLogoutTest`,
+where the doc states it. `CTGEndpointMappingTest` asserts the reuse
+family's byte-identity and says so rather than repeating it.
+
+### Final state of the batch
+
+14 test files and one instrument, 102 pipelines, added to batches 1–3's
+45 files and 586 pipelines: **59 files, 688 pipelines, 0 aborted** under
+`cd staging && make test`. 43 pipelines are green — batches 1–3's 24,
+the fifteen Error Construction pipelines (which run against
+`src/CTGUserbaseError.php`, already written), and the four
+`readRefreshCookie` pipelines (which run against the vendored
+`CTGRequest`). Every other pipeline in this batch is red for the one
+legitimate reason: the error on a red result is `Class "…" not found`
+for a `Services`, `Util` or `Endpoints` citizen, or a downstream
+`on null` from the stage that could not build a world.
+
+Both mechanical checks are clean. The eager-evaluation grep
+(`grep -n 'CTGTestPredicates::[a-zA-Z]*(\[\?\$state' tests/*.php`)
+returns nothing and caught nothing in this batch — every cross-part
+comparison was written inside its assert closure from the start. The
+duplicate stage/assert label check returns nothing.
+
+## Tests — final state
+
+The consolidated list of open doc and spec questions raised across all
+four conformance batches, so the implementer and the document owners
+have one place to look. Each is stated in full in its own entry above;
+what follows is the question and where it bites.
+
+**Doc conflicts — two.**
+
+1. **The attempt delay throttles the MFA five-failures case.** MFA
+   Verify's "five wrong codes — the fifth is `MFA_ATTEMPTS_EXCEEDED`"
+   cannot hold at one instant, because the fourth submission is
+   `TOO_MANY_ATTEMPTS` and never reaches `recordJTIFailure`. The
+   pipeline advances the clock by `attempt_retry_delay` between
+   submissions. *Suggested wording:* "five wrong codes, each outside the
+   attempt delay window."
+2. **`listPermissions` with the registry throwing.** The doc says the
+   reserved entries still resolve; the PHP spec gives `listPermissions`
+   no catch. Bound literally to the doc. *Either* the operation swallows
+   a registry read failure and returns only the reserved catalogue — and
+   the spec should say so, and say whether `listRoles` does the same —
+   *or* the doc's sentence means only "the reserved entries need no
+   storage read", and the case should be restated against
+   `isRegistered` / `reservedPermissions`. The suite cannot tell which.
+
+**Spec gaps — three.**
+
+3. **`Util\CTGPasswordHasher`'s constructor is never declared.** The
+   Engine Bindings section requires a bound `RandomSource` for
+   `dummyHash`, but no config keys are stated. The suite assumes
+   `init(['random' => …])`. If it is anything else, three pipelines in
+   `CTGPasswordHasherContractTest.php` change one key. The same gap
+   covers `Util\CTGBase32Codec`, constructed as `new CTGBase32Codec()`.
+4. **`CTGMemoryGroupStorage` cannot hold a group at id `0`.** The doc
+   requires both halves of "zero is an ordinary identifier"; the double
+   assigns ids from a counter at 1 and overwrites a supplied one, so the
+   second half runs on an anonymous `GroupStorage` local to
+   `CTGPermissionResolutionTest`. If the double should honour a supplied
+   id the way `CTGMemoryUserStorage` does, that pipeline collapses to
+   one world.
+5. **The doc's `readRefreshCookie` has no PHP counterpart.** The spec
+   deletes the reader and pins the behavior to `CTGRequest::cookies()`;
+   the four reader cases are bound there. The doc could say the reader
+   may be satisfied by the platform's request object.
+
+**Bindings a document owner may want to confirm — five.**
+
+6. **`listByIds` ordering.** The doc's "in that same order" is
+   ambiguous; the spec's "name-ascending" settles it, and the doubles
+   implement name-ascending with the id as tiebreak.
+7. **`generate()` does not persist.** Recovery-code storage is treated
+   as the caller's job; every redeem pipeline calls `replaceAllForUser`
+   explicitly. An implementation that persisted inside `generate` fails
+   those pipelines' setup.
+8. **`resolveOneTimeToken` under a non-one-time purpose** is asserted as
+   `INVALID_ARGUMENT`, by the doc's "rejects on exactly the same
+   grounds" sentence rather than by a case of its own.
+9. **`forgotPassword`'s throttle is only ever inherited.** It applies
+   `checkAttempt(email)` but records no failure of its own, so the
+   "identical policy, keyed by user id and normalized email" case is
+   only reachable through failures another email-keyed flow recorded.
+   The pipeline binds it that way.
+10. **The twenty-two derived producer class names.** Only six of the 28
+    are stated in the spec; the rest follow its naming rule. A different
+    name in the implementation turns a whole file red for the wrong
+    reason.
+
+**Not a conflict, recorded so it is not "fixed":** the three error type
+names that must NOT exist — `PASSWORD_BREACHED`,
+`REFRESH_TOKEN_REVOKED`, `GROUP_NAME_INVALID` — are guarded by three
+pipelines in `CTGErrorConstructionTest.php`. Adding any of them would
+pass every other case in the suite while diverging from the design.
