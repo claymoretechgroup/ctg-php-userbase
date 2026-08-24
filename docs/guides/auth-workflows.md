@@ -26,9 +26,15 @@ The mapping from error type to status is tabulated in
   the caller's resolved grants, expires in `access_ttl` seconds (900 by
   default), and is never stored by the server.
 * **The refresh token** is an `HttpOnly; Secure; SameSite=Strict` cookie
-  named `refresh_token`, scoped to `Path=/auth/refresh`. The browser
-  attaches it to exactly one endpoint and JavaScript cannot read it. It
-  is **rotated on every use**.
+  named `refresh_token`, scoped to `Path=/auth`. The browser attaches it
+  to the two endpoints that read it — `POST /auth/refresh` and
+  `POST /auth/logout` — and to nothing outside `/auth`, and JavaScript
+  cannot read it. It is **rotated on every use**.
+* Because the cookie is `SameSite=Strict`, a browser withholds it on
+  cross-site requests, so **a client served from a different origin than
+  this service cannot refresh** — its `POST /auth/refresh` arrives with
+  no cookie and is answered 401. Serve the client and the service
+  same-site.
 
 ---
 
@@ -87,7 +93,7 @@ Content-Type: application/json
 
 ```http
 HTTP/1.1 200 OK
-Set-Cookie: refresh_token=4c81…; Max-Age=1209600; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: refresh_token=4c81…; Max-Age=1209600; Path=/auth; Secure; HttpOnly; SameSite=Strict
 ```
 
 ```json
@@ -141,7 +147,7 @@ Content-Type: application/json
 
 ```http
 HTTP/1.1 200 OK
-Set-Cookie: refresh_token=4c81…; Max-Age=1209600; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: refresh_token=4c81…; Max-Age=1209600; Path=/auth; Secure; HttpOnly; SameSite=Strict
 ```
 
 ```json
@@ -168,7 +174,7 @@ Cookie: refresh_token=4c81…
 
 ```http
 HTTP/1.1 200 OK
-Set-Cookie: refresh_token=b207…; Max-Age=1209600; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: refresh_token=b207…; Max-Age=1209600; Path=/auth; Secure; HttpOnly; SameSite=Strict
 ```
 
 ```json
@@ -193,7 +199,7 @@ cookie:
 
 ```http
 HTTP/1.1 401 Unauthorized
-Set-Cookie: refresh_token=; Max-Age=0; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: refresh_token=; Max-Age=0; Path=/auth; Secure; HttpOnly; SameSite=Strict
 
 {"success":false,"result":"Authorization token required"}
 ```
@@ -212,7 +218,7 @@ Cookie: refresh_token=b207…
 
 ```http
 HTTP/1.1 200 OK
-Set-Cookie: refresh_token=; Max-Age=0; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: refresh_token=; Max-Age=0; Path=/auth; Secure; HttpOnly; SameSite=Strict
 
 {"success":true,"result":{"status":"logged_out"}}
 ```
@@ -326,7 +332,7 @@ Content-Type: application/json
 
 ```http
 HTTP/1.1 200 OK
-Set-Cookie: refresh_token=; Max-Age=0; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: refresh_token=; Max-Age=0; Path=/auth; Secure; HttpOnly; SameSite=Strict
 ```
 
 ```json
@@ -358,7 +364,7 @@ Content-Type: application/json
 
 ```http
 HTTP/1.1 200 OK
-Set-Cookie: refresh_token=; Max-Age=0; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: refresh_token=; Max-Age=0; Path=/auth; Secure; HttpOnly; SameSite=Strict
 
 {"success":true,"result":{"status":"reverted"}}
 ```

@@ -215,7 +215,7 @@ rules **are** the design doc's read rules.
 | Constant | Value | Description |
 |----------|-------|-------------|
 | NAME | `'refresh_token'` | The cookie's name, fixed by the design doc |
-| PATH | `'/auth/refresh'` | The only path the browser attaches it to |
+| PATH | `'/auth'` | The authentication path — the narrowest prefix covering both endpoints that read the cookie, `/auth/refresh` and `/auth/logout` |
 
 ### CTGUserbaseCookie.refreshCookie :: STRING, INT -> STRING
 
@@ -224,7 +224,7 @@ A complete `Set-Cookie` header value with `Max-Age`, `Path`, `Secure`,
 
 ```php
 CTGUserbaseCookie::refreshCookie($token, 1209600);
-// refresh_token=<token>; Max-Age=1209600; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+// refresh_token=<token>; Max-Age=1209600; Path=/auth; Secure; HttpOnly; SameSite=Strict
 ```
 
 ### CTGUserbaseCookie.clearRefreshCookie :: VOID -> STRING
@@ -234,7 +234,7 @@ only cleared by a directive matching the one that set it.
 
 ```php
 CTGUserbaseCookie::clearRefreshCookie();
-// refresh_token=; Max-Age=0; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict
+// refresh_token=; Max-Age=0; Path=/auth; Secure; HttpOnly; SameSite=Strict
 ```
 
 ---

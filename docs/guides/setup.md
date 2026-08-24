@@ -92,6 +92,18 @@ and every browser call fails with no error naming the cause.
 USERBASE_CORS_ORIGINS=https://app.example.com,https://admin.example.com
 ```
 
+**CORS does not buy you renewal.** The refresh cookie is
+`SameSite=Strict`, so a browser withholds it on every cross-site request
+whatever the CORS policy says. A client served from a different origin
+than this service can log in, but its `POST /auth/refresh` arrives with
+no cookie and is answered 401 — it is limited to the lifetime of one
+access token and must re-authenticate after it. Naming the client's
+origin here does not change that; nothing at the client can. Any
+deployment that expects sessions to outlive one access token must serve
+the client and this service **same-site**. The attribute is not
+configurable, deliberately: making it one would put the library's CSRF
+posture in a deployment's hands.
+
 ### Error details
 
 `USERBASE_EXPOSE_ERROR_DETAILS=true` puts a typed error's `data` map into
