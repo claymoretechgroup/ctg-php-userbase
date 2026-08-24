@@ -1,9 +1,9 @@
 # ctg-php-userbase — PHP Implementation Specification
 
 Stage 2 artifact. Implements `design-docs/userbase-design-doc.md`
-("CTG Userbase") at commit **`7d273cf`** — **the sole behavioral
+("CTG Userbase") at commit **`85ddb8f`** — **the sole behavioral
 authority**. **Spec revision 2026-08-23**: this revision rebinds the
-document from `9a75d84` to `7d273cf` and carries that commit's eight
+document from `9a75d84` to `85ddb8f` and carries that commit's twelve
 amendments — indexed under the doc's Purpose as *Amendments
 (2026-08-23)* — into every section of this spec they reach. Every
 behavior in this spec traces to a section of that document; sections are
@@ -940,7 +940,7 @@ use CTG\Userbase\CTGUserbaseError;
 class CTGUserbaseCookie
 {
     public const NAME = 'refresh_token';
-    public const PATH = '/auth/refresh';
+    public const PATH = '/auth';
 
     // :: STRING, INT -> STRING
     // Complete Set-Cookie header value with HttpOnly, Secure,
@@ -1841,9 +1841,11 @@ change shape.
 **`current_refresh_token` is not an input to any operation in this
 library.** It was removed from `changePassword`, `listSessions`,
 `revokeOtherSessions`, and `confirmEmailChange`, and no new operation may
-take it. The refresh token is delivered in a cookie scoped to
-`/auth/refresh` and is presented nowhere else, so the parameter could not
-be filled by any conforming client; a signature carrying it describes
+take it. The refresh token is delivered in a cookie scoped to the
+authentication path (`Path=/auth`) and is presented nowhere else — to
+`/auth/refresh` and `/auth/logout`, and to nothing this operation set can
+be reached through — so the parameter could not be filled by any
+conforming client; a signature carrying it describes
 behavior the system does not have.
 
 The caller's own session is resolved instead from the access token the
@@ -4052,9 +4054,35 @@ per-request state exists anywhere in this library.
   cookie, a missing `Cookie` header, and an empty one all yield `null`,
   which is what drives the two no-cookie behaviors below.
 - **Header value** produced by `refreshCookie`:
-  `refresh_token=<token>; Max-Age=<n>; Path=/auth/refresh; Secure; HttpOnly; SameSite=Strict`.
+  `refresh_token=<token>; Max-Age=<n>; Path=/auth; Secure; HttpOnly; SameSite=Strict`.
   `clearRefreshCookie` emits the identical construction with an empty
   value and `Max-Age=0`.
+- **`Path` is `/auth`, and the constant is the only site that says so.**
+  The path must cover every endpoint this specification has reading the
+  credential — `/auth/refresh` and `/auth/logout` — and `/auth` is the
+  narrowest prefix containing both. A narrower `Path=/auth/refresh` is
+  not a stricter version of the same rule but a different and broken one:
+  a conforming browser would never attach the cookie to `/auth/logout`,
+  so `CTGUserbaseAuthLogout::POST`'s revocation branch would be
+  unreachable and only its no-cookie branch would ever run — a specified
+  behavior silently deleted by an attribute. The CSRF posture is
+  unaffected, because it never rested on the path: it rests on
+  `SameSite=Strict`, which withholds the cookie on every cross-site
+  request whatever its path, and on the JSON-only content-type rule
+  below. If a later revision adds a third endpoint that reads the cookie,
+  `CTGUserbaseCookie::PATH` must widen to cover it or the endpoint must
+  be placed under `/auth`.
+- **`SameSite=Strict` is a deployment constraint, not just an attribute.**
+  A browser withholds the cookie on any request the user did not reach
+  from this service's own site, so a client served from a different
+  origin than this service **cannot refresh**: its `POST /auth/refresh`
+  arrives with no cookie and takes the 401 branch below. Nothing in this
+  binding can work around it at the client, and nothing here is
+  configurable — the design doc records a configurable `SameSite` as a
+  **rejection**, not a deferral, so this binding ships no configuration
+  key for it and none may be added without amending the doc first. Any
+  deployment expecting sessions to outlive one access token must serve
+  the client and this service same-site.
 - Per-endpoint cookie behavior is the doc's table verbatim: login (`mfa_required:false`)
   sets; login (`true`) sets nothing; `/auth/mfa/verify` sets;
   `/auth/refresh` reads then sets, and **clears** on
@@ -4085,7 +4113,7 @@ per-request state exists anywhere in this library.
   ```
 
   **The directive is emitted whether or not the request carried a
-  cookie.** These paths are outside `Path=/auth/refresh`, so a browser
+  cookie.** These paths are outside `Path=/auth`, so a browser
   will usually send none, and a clearing directive against a cookie that
   was never sent is correct and harmless. All three clearing endpoints
   emit **byte-identical** directives, because `clearRefreshCookie` is one
@@ -4227,7 +4255,7 @@ api-server surface this library does not use.
 
 **Both envelope shapes are JSON and both carry
 `Content-Type: application/json; charset=utf-8`,** and now they get it
-the same way. The design doc's authorization failure is a plain string
+the same way. The design doc's authentication failure is a plain string
 *in the `result` field* and not a `text/plain` body: "Every response body
 is JSON and uses one envelope" (Request and Response Shapes).
 `_sendFailure` emits the type and records `content-type` as an automatic
@@ -4265,7 +4293,7 @@ with a `CTGUserbaseError`, and now it does exactly one thing with it.
 exactly. Two envelope shapes come out of it:
 
 ```php
-// authentication / authorization failure — a plain string
+// authentication failure — a plain string
 ['status' => 401, 'envelope' => 'Authorization token required']
 // operation failure — a map
 ['status' => 403, 'envelope' => ['type' => 'PERMISSION_DENIED',
