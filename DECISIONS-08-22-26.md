@@ -3577,3 +3577,50 @@ before the rebind, all passing unchanged, plus the four added here.
 ## Endpoint folder layout (2026-08-23, user-directed)
 
 `src/Endpoints/` reorganized into lowercase route folders mirroring `public/` (auth/, auth/mfa/, mfa/, password/, me/, me/email/, admin/, admin/group/); support classes stay at the root. Class names and the flat `CTG\Userbase\Endpoints` namespace are UNCHANGED (user's call: folders are organizational, names align with routes as lowercase). Mechanism: composer `classmap` entry for `src/Endpoints/` (PSR-4 would force namespace segments to match folder case). Consequence: adding an endpoint file requires `composer dump-autoload` (staging: `make composer CMD="dump-autoload"`). Suite re-run: 834/834. Convention applies to future endpoint layers (demo app).
+
+## Documentation pass (2026-08-23)
+
+Written against HEAD `9fd1f06` (suite 834/834), to
+`/home/mastergray/aleph-null-media/prompts/ctg-documentation-style-guide.md`:
+`README.md` rewritten to the house form, thirteen class docs plus
+`Storage.md`, `Testing.md` and `Endpoints.md` under `docs/`, and four
+guides under `docs/guides/`. Docs only — `src/`, `tests/`,
+`composer.json` and `schema/` untouched.
+
+**No src-vs-spec discrepancy was found.** Every signature, config key,
+class name, folder path, error type and status code documented was
+grep-verified against `src/` first and cross-read against `docs/spec.md`.
+The spec is current with the endpoint folder reorganization (its
+Endpoints section already describes the lowercase route folders and the
+classmap), the error table, the wire-type collapse, `failure(): never`,
+and the storage construction shape. The only stale artifact was the
+**old README**, which still claimed api-server 2.0.0 and
+"788/791 pipelines, 3 reds" — both superseded by the 2.1 rebind recorded
+above — and it was rewritten rather than patched.
+
+Two documented examples were executed rather than asserted:
+
+- The README's first two examples (all-fakes wiring, register → verify →
+  login, then verify + `hasPermission`) were extracted and run in the
+  staging web container. They produce exactly the documented values:
+  `['mfa_required','user','state']`, `mfa_required` false,
+  `hasPermission(profile:read)` true, `hasPermission(users:delete)`
+  false.
+- `docs/guides/testing-your-app.md`'s `AppFixture` and its worked
+  `SignUpTest` pipeline were extracted verbatim, run through
+  `tests/run.php`, and are **10/10 green**. The extraction caught one
+  real defect while drafting — the fixture's `type()` helper needed a
+  `use CTG\Userbase\CTGUserbaseError;` the import list did not carry —
+  which was fixed in the guide before it shipped.
+
+Scratch files used for those two runs were deleted; nothing was added
+under `tests/`.
+
+**Style-guide note.** The guide's "Examples ... start with the simplest
+possible usage" is bent in the README: this library's simplest usage is
+still a twenty-binding wiring, because `CTGAuthOps` validates every
+contract and service eagerly at construction and there is no partial
+form. The first example is therefore long. It is shown against the
+shipped doubles rather than MySQL so that it is copy-pasteable and needs
+no database, and the deployment form is deferred to
+`docs/guides/setup.md`.
