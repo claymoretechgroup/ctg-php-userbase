@@ -21,3 +21,6 @@ vendor/
 composer.lock
 lib/
 staging/
+
+# Unversioned local docs
+archive/

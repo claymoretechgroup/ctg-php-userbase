@@ -1357,7 +1357,7 @@ Package name follows the sibling convention (`ctg/php-db`,
 {
     "name": "ctg/php-userbase",
     "version": "1.0.0",
-    "description": "JWT access tokens, rotating refresh tokens, TOTP MFA, and permission-based authorization",
+    "description": "Complete user-base management: identity, TOTP MFA, JWT sessions with rotating refresh, role-based authorization with scoped roles and groups, and administration",
     "type": "library",
     "license": "MIT",
     "repositories": [
