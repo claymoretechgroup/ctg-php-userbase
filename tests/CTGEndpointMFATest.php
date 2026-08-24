@@ -115,7 +115,7 @@ $pipelines[] = CTGTest::init('POST /auth/mfa/verify succeeding — sets the cook
     ->assert('marked HttpOnly', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()) ?? '', 'HttpOnly'), CTGTestPredicates::isTrue())
     ->assert('marked Secure', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()) ?? '', 'Secure'), CTGTestPredicates::isTrue())
     ->assert('marked SameSite=Strict', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'SameSite'), CTGTestPredicates::equals('Strict'))
-    ->assert('scoped to the refresh path', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Path'), CTGTestPredicates::equals('/auth/refresh'))
+    ->assert('scoped to the authentication path', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Path'), CTGTestPredicates::equals('/auth'))
     ->assert('with the refresh token\'s remaining lifetime as its Max-Age', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Max-Age'), CTGTestPredicates::equals((string) Fixture::SCALARS['refresh_ttl']))
     ->assert('the body carries user', fn(CTGTestState $state) => array_key_exists('user', Endpoints::result($state->getSubject()) ?? []), CTGTestPredicates::isTrue())
     ->assert('the body carries access_token', fn(CTGTestState $state) => array_key_exists('access_token', Endpoints::result($state->getSubject()) ?? []), CTGTestPredicates::isTrue())

@@ -73,6 +73,19 @@ $auCookieOf = static function (array $response): ?string {
     return $directive === null ? null : Endpoints::cookieValue($directive);
 };
 
+// :: STRING, STRING -> BOOL
+// The browser's path-matching rule: is a cookie carrying this Path attached to a request for this path?
+// Exactly as a conforming user agent applies it — equal, or a prefix ending at a segment boundary
+$auPathMatches = static function (string $cookiePath, string $requestPath): bool {
+    if ($cookiePath === $requestPath) {
+        return true;
+    }
+    if (!str_starts_with($requestPath, $cookiePath)) {
+        return false;
+    }
+    return str_ends_with($cookiePath, '/') || $requestPath[strlen($cookiePath)] === '/';
+};
+
 
 // ═══════════════════════════════════════════════════════════════
 // ENVELOPES AND PARAMETERS
@@ -137,7 +150,7 @@ $pipelines[] = CTGTest::init('POST /auth/register with a valid body — 200, { s
 // COOKIE BEHAVIOR — LOGIN
 // ═══════════════════════════════════════════════════════════════
 
-$pipelines[] = CTGTest::init('POST /auth/login succeeding with mfa_required: false — sets the refresh_token cookie, script-inaccessible, TLS-only, cross-site-withheld and scoped to the refresh path; the body carries user, access_token and access_expires_at and NOT refresh_token')
+$pipelines[] = CTGTest::init('POST /auth/login succeeding with mfa_required: false — sets the refresh_token cookie, script-inaccessible, TLS-only, cross-site-withheld and scoped to the authentication path; the body carries user, access_token and access_expires_at and NOT refresh_token')
     ->stage('log in', function (CTGTestState $state) use ($auWorld, $auLogin) {
             $world = $auWorld();
             return $auLogin($world);
@@ -148,7 +161,7 @@ $pipelines[] = CTGTest::init('POST /auth/login succeeding with mfa_required: fal
     ->assert('marked HttpOnly — script-inaccessible', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()) ?? '', 'HttpOnly'), CTGTestPredicates::isTrue())
     ->assert('marked Secure — TLS-only', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()) ?? '', 'Secure'), CTGTestPredicates::isTrue())
     ->assert('marked SameSite=Strict — cross-site-withheld', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'SameSite'), CTGTestPredicates::equals('Strict'))
-    ->assert('and scoped to the refresh path', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Path'), CTGTestPredicates::equals('/auth/refresh'))
+    ->assert('and scoped to the authentication path', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Path'), CTGTestPredicates::equals('/auth'))
     ->assert('its Max-Age is the refresh token\'s remaining lifetime, off the fixed clock', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Max-Age'), CTGTestPredicates::equals((string) Fixture::SCALARS['refresh_ttl']))
     ->assert('the body carries user', fn(CTGTestState $state) => array_key_exists('user', Endpoints::result($state->getSubject()) ?? []), CTGTestPredicates::isTrue())
     ->assert('the body carries access_token', fn(CTGTestState $state) => array_key_exists('access_token', Endpoints::result($state->getSubject()) ?? []), CTGTestPredicates::isTrue())
@@ -179,6 +192,25 @@ $pipelines[] = CTGTest::init('The access_token in that body verifies with scope 
             sort($expected);
             return $permissions === $expected;
         }, CTGTestPredicates::isTrue())
+    ;
+
+$pipelines[] = CTGTest::init('The credential\'s path covers every endpoint that reads it — the login Set-Cookie attaches to POST /auth/refresh and POST /auth/logout, the two endpoints specified as reading it, and to no path outside /auth')
+    ->stage('log in, then take the browser\'s view of the directive it set', function (CTGTestState $state) use ($auWorld, $auLogin) {
+            return Endpoints::attribute(Endpoints::cookie($auLogin($auWorld())) ?? '', 'Path');
+        })
+    ->assert('the Path component is exactly /auth — the narrowest prefix containing both readers', fn(CTGTestState $state) => $state->getSubject(), CTGTestPredicates::equals('/auth'))
+    ->assert('it is attached to POST /auth/refresh', fn(CTGTestState $state) => $auPathMatches((string) $state->getSubject(), '/auth/refresh'), CTGTestPredicates::isTrue())
+    ->assert('it is attached to POST /auth/logout — a Path narrow enough to exclude this one fails here, which is the point of the case', fn(CTGTestState $state) => $auPathMatches((string) $state->getSubject(), '/auth/logout'), CTGTestPredicates::isTrue())
+    ->assert('and to nothing outside /auth: /me, /me/password, /me/sessions, /me/email/confirm, /password/reset and /admin receive no cookie', function (CTGTestState $state) use ($auPathMatches) {
+            $outside = ['/me', '/me/password', '/me/sessions', '/me/email/confirm', '/password/reset', '/admin/users'];
+            foreach ($outside as $path) {
+                if ($auPathMatches((string) $state->getSubject(), $path)) {
+                    return false;
+                }
+            }
+            return true;
+        }, CTGTestPredicates::isTrue())
+    ->assert('the rule is segment-wise, not string-prefix — a sibling like /authorize is outside /auth too', fn(CTGTestState $state) => $auPathMatches((string) $state->getSubject(), '/authorize'), CTGTestPredicates::isFalse())
     ;
 
 $pipelines[] = CTGTest::init('POST /auth/login returning mfa_required: true — the body carries mfa_token and mfa_expires_at, carries no user and no access_token, and NO cookie is set')
@@ -326,6 +358,25 @@ $pipelines[] = CTGTest::init('POST /auth/logout — 200 { status: "logged_out" }
             ];
             return $shape($setting) === $shape($clearing);
         }, CTGTestPredicates::isTrue())
+    ;
+
+$pipelines[] = CTGTest::init('POST /auth/logout carrying the cookie revokes the session it names — the branch a browser can only reach now that the cookie\'s Path is /auth')
+    ->stage('log in, log out with the cookie the login set, then present the same cookie to refresh', function (CTGTestState $state) use ($auWorld, $auLogin, $auLogout, $auRefresh, $auCookieOf) {
+            $world  = $auWorld();
+            $cookie = $auCookieOf($auLogin($world));
+            $logout = $auLogout($world, ['cookie' => $cookie]);
+            $world['clock']->advance(60);
+            return [
+                'world'  => $world,
+                'cookie' => $cookie,
+                'logout' => $logout,
+                'after'  => $auRefresh($world, ['cookie' => $cookie]),
+            ];
+        })
+    ->assert('the logout answered 200', fn(CTGTestState $state) => $state->getSubject()['logout']['status'], CTGTestPredicates::equals(200))
+    ->assert('the revocation branch really ran — the record was revoked, not merely read', fn(CTGTestState $state) => $state->getSubject()['world']['refresh_tokens']->calls('revoke'), CTGTestPredicates::equals(1))
+    ->assert('nothing is left live for that user', fn(CTGTestState $state) => $state->getSubject()['world']['refresh_tokens']->listActiveByUser('u1', Fixture::NOW + 60), CTGTestPredicates::equals([]))
+    ->assert('and the cookie no longer refreshes — 401', fn(CTGTestState $state) => $state->getSubject()['after']['status'], CTGTestPredicates::equals(401))
     ;
 
 $pipelines[] = CTGTest::init('POST /auth/logout with no cookie — 200 with the identical body; the operation never runs')

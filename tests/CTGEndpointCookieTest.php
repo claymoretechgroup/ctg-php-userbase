@@ -54,12 +54,12 @@ $ckReadRaw = static fn(string $header): ?string => (new CTGRequest(
 // WRITING
 // ═══════════════════════════════════════════════════════════════
 
-$pipelines[] = CTGTest::init('refreshCookie(token, 60) — the returned header value carries the token, a max-age of 60, and the four attributes')
+$pipelines[] = CTGTest::init('refreshCookie(token, 60) — the returned header value carries the token, a max-age of 60, and the four attributes, whose path component is exactly /auth')
     ->stage('build a setting directive', fn(CTGTestState $state) => CTGUserbaseCookie::refreshCookie('the-token', 60))
     ->assert('it is a STRING, naming no framework type', fn(CTGTestState $state) => $state->getSubject(), CTGTestPredicates::isType('string'))
     ->assert('the cookie is named refresh_token and carries the token', fn(CTGTestState $state) => Endpoints::cookieValue($state->getSubject()), CTGTestPredicates::equals('the-token'))
     ->assert('Max-Age is 60', fn(CTGTestState $state) => Endpoints::attribute($state->getSubject(), 'Max-Age'), CTGTestPredicates::equals('60'))
-    ->assert('Path is the refresh path', fn(CTGTestState $state) => Endpoints::attribute($state->getSubject(), 'Path'), CTGTestPredicates::equals('/auth/refresh'))
+    ->assert('Path is the authentication path', fn(CTGTestState $state) => Endpoints::attribute($state->getSubject(), 'Path'), CTGTestPredicates::equals('/auth'))
     ->assert('Secure is set', fn(CTGTestState $state) => Endpoints::hasAttribute($state->getSubject(), 'Secure'), CTGTestPredicates::isTrue())
     ->assert('HttpOnly is set', fn(CTGTestState $state) => Endpoints::hasAttribute($state->getSubject(), 'HttpOnly'), CTGTestPredicates::isTrue())
     ->assert('and SameSite is Strict', fn(CTGTestState $state) => Endpoints::attribute($state->getSubject(), 'SameSite'), CTGTestPredicates::equals('Strict'))

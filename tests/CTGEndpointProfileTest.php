@@ -226,7 +226,7 @@ $pipelines[] = CTGTest::init('POST /me/email/confirm succeeding — the response
     ->assert('the status is 200', fn(CTGTestState $state) => $state->getSubject()['response']['status'], CTGTestPredicates::equals(200))
     ->assert('the request carried no cookie and a clearing directive went out anyway', fn(CTGTestState $state) => Endpoints::cookieValue(Endpoints::cookie($state->getSubject()['response']) ?? ''), CTGTestPredicates::equals(''))
     ->assert('with Max-Age=0', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'Max-Age'), CTGTestPredicates::equals('0'))
-    ->assert('the same path as the setting directive', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'Path'), CTGTestPredicates::equals('/auth/refresh'))
+    ->assert('the same path as the setting directive', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'Path'), CTGTestPredicates::equals('/auth'))
     ->assert('carrying HttpOnly', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'HttpOnly'), CTGTestPredicates::isTrue())
     ->assert('carrying Secure', fn(CTGTestState $state) => Endpoints::hasAttribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'Secure'), CTGTestPredicates::isTrue())
     ->assert('carrying SameSite=Strict', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()['response']) ?? '', 'SameSite'), CTGTestPredicates::equals('Strict'))
@@ -312,7 +312,7 @@ $pipelines[] = CTGTest::init('POST /me/email/revert clears the cookie — every 
     ->assert('with the reverted status shape', fn(CTGTestState $state) => Endpoints::result($state->getSubject()), CTGTestPredicates::equals(['status' => 'reverted']))
     ->assert('a clearing directive went out', fn(CTGTestState $state) => Endpoints::cookieValue(Endpoints::cookie($state->getSubject()) ?? ''), CTGTestPredicates::equals(''))
     ->assert('with Max-Age=0', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Max-Age'), CTGTestPredicates::equals('0'))
-    ->assert('and the same path as the setting directive', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Path'), CTGTestPredicates::equals('/auth/refresh'))
+    ->assert('and the same path as the setting directive', fn(CTGTestState $state) => Endpoints::attribute(Endpoints::cookie($state->getSubject()) ?? '', 'Path'), CTGTestPredicates::equals('/auth'))
     ;
 
 return $pipelines;
