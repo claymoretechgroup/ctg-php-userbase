@@ -13,8 +13,9 @@ class CTGUserbaseCookie {
     // The cookie's name, fixed by the design doc
     public const NAME = 'refresh_token';
 
-    // The only path the browser attaches it to
-    public const PATH = '/auth/refresh';
+    // The authentication path — the narrowest prefix covering every endpoint specified to read the cookie: /auth/refresh and /auth/logout
+    // NOTE: A narrower /auth/refresh is not a stricter version of the same rule; a conforming browser would never attach the cookie to /auth/logout, deleting that endpoint's revocation branch
+    public const PATH = '/auth';
 
     /**
      *

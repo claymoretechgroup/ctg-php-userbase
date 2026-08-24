@@ -704,7 +704,7 @@ class CTGAuthOps {
 
     // :: {actor:ARRAY, current_password:STRING, new_password:STRING} -> {status:STRING}
     // NOTE: Spares the session sessionOfActor($actor) names; a NULL spares nothing. There is no token parameter and no conforming client could fill one —
-    //       the refresh cookie is scoped to /auth/refresh and is presented nowhere else.
+    //       the refresh cookie is scoped to the authentication path (/auth) and is presented nowhere else.
     // NOTE: The caller keeps working and is told nothing extra — no reissued token, no cookie — because the credentials it already holds are still the live ones.
     public function changePassword(array $input): array {
         $user = $this->_self($input, 'password:change');
